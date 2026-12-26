@@ -1,8 +1,14 @@
 // Dibujo 3D de un escenario con three.js. Lo usan el editor (editor.html) y el visor (visor.html).
 // Cada tipo de elemento tiene una función de dibujo registrada en DIBUJOS: para añadir tipos nuevos basta con
 // registrarTipo() en escenario-core.js y registrarDibujo() aquí.
-import * as THREE from 'three';
-import { Sky } from 'three/addons/objects/Sky.js';
+import * as THREE from 'three/webgpu';
+import {
+  float, vec2, vec3, vec4, uniform, attribute, uv, normalWorld, materialColor,
+  mix, clamp, smoothstep, abs, max, sin, pow, exp, atan, sign,
+  length, Discard, Fn, If
+} from 'three/tsl';
+import { ruido2TSL, convertirANodeMaterial, conUniformsCompat } from './tsl-ayuda.js';
+import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
 import { cortarTronco, elegirTramo } from './troncos.mjs';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
@@ -1431,24 +1437,21 @@ function texAnillos() {
 }
 // nieve en las caras de arriba (en coordenadas del mundo: el tronco puede girar) y un poco de escarcha
 function conNieveArriba(m, cuanta) {
-  m.onBeforeCompile = sh => {
-    sh.vertexShader = 'varying vec3 vNorMundoT;\n' + sh.vertexShader.replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\n vNorMundoT = normalize(mat3(modelMatrix) * objectNormal);');
-    sh.fragmentShader = 'varying vec3 vNorMundoT;\n' + sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
-      { float nieve = smoothstep(0.25, 0.7, vNorMundoT.y) * ${cuanta.toFixed(2)};
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.93, 0.96, 1.0), nieve); }`);
-  };
-  m.customProgramCacheKey = () => 'tronco-nieve-' + cuanta;
-  return m;
+  const nm = convertirANodeMaterial(m, THREE.MeshStandardNodeMaterial);
+  const nieve = smoothstep(0.25, 0.7, normalWorld.y).mul(cuanta);
+  nm.colorNode = mix(materialColor.rgb, vec3(0.93, 0.96, 1.0), nieve);
+  nm.userData.tslTipo = 'tronco-nieve';
+  return nm;
 }
 function matsTronco(aspecto) {
   const a = aspecto === 'tronco_helado' || aspecto === 'tronco_ardiente' ? aspecto : 'tronco';
   if (TRONCO.mats[a]) return TRONCO.mats[a];
   const base = TRONCO.corteza;
-  const corteza = new THREE.MeshStandardMaterial({ map: base.map, roughnessMap: base.metalnessMap || base.roughnessMap || null, metalness: 0, roughness: 1, color: '#ffffff' });
+  let corteza = new THREE.MeshStandardMaterial({ map: base.map, roughnessMap: base.metalnessMap || base.roughnessMap || null, metalness: 0, roughness: 1, color: '#ffffff' });
   const corte = new THREE.MeshStandardMaterial({ map: texAnillos(), roughness: 0.9, metalness: 0 });
   if (a === 'tronco_helado') {
     corteza.color.set('#b9cfe0'); corteza.roughness = 0.55; corteza.emissive = new THREE.Color('#1c4561'); corteza.emissiveIntensity = 0.18;
-    conNieveArriba(corteza, 0.85);
+    corteza = conNieveArriba(corteza, 0.85);
     corte.color.set('#cfe2ef'); corte.roughness = 0.4;
   } else if (a === 'tronco_ardiente') {
     corteza.color.set('#5a3d2c'); corteza.emissive = new THREE.Color('#ff4a10'); corteza.emissiveMap = base.map; corteza.emissiveIntensity = 0.35;
@@ -2114,9 +2117,15 @@ export class Escena3D {
 
   // --- Cielo, sol, IBL, rebote cálido y atmósfera ---
   _crearAmbiente() {
-    this.cielo = new Sky(); this.cielo.scale.setScalar(10000);
-    const u = this.cielo.material.uniforms;
-    u.turbidity.value = 2; u.rayleigh.value = 0.9; u.mieCoefficient.value = 0.004; u.mieDirectionalG.value = 0.8;
+    this.cielo = new SkyMesh(); this.cielo.scale.setScalar(10000);
+    this.cielo.turbidity.value = 2; this.cielo.rayleigh.value = 0.9; this.cielo.mieCoefficient.value = 0.004; this.cielo.mieDirectionalG.value = 0.8;
+    this.cielo.material.uniforms = {
+      turbidity: this.cielo.turbidity,
+      rayleigh: this.cielo.rayleigh,
+      mieCoefficient: this.cielo.mieCoefficient,
+      mieDirectionalG: this.cielo.mieDirectionalG,
+      sunPosition: this.cielo.sunPosition
+    };
     this.scene.add(this.cielo);
     // Cielo dinámico volumétrico (por defecto): Rayleigh+Mie, nubes animadas, sol HDR, estrellas y luna
     this.cieloDinamico = new CieloDinamico({ brillo: 2.15 });
@@ -2159,7 +2168,7 @@ export class Escena3D {
     this.atmosferaVol.visible = this.fotorrealismo.atmosfera;
     this.scene.add(this.atmosferaVol);
     this.foco = new THREE.Vector3();
-    // Mejora 2 y 5: Postprocesado EffectComposer (lazy en render), comparador dividido y auto-ajuste por FPS
+    // Mejora 2 y 5: Postprocesado RenderPipeline (lazy en render), comparador dividido y auto-ajuste por FPS
     this.post = null;
     this.comparador = { activo: false, split: 0.5 };
     this.monitorFps = new MonitorFPS((nuevoPerfil, fps) => {
@@ -2300,7 +2309,7 @@ export class Escena3D {
     const sunBase = new THREE.Vector3().setFromSphericalCoords(1, (90 - Math.max(elev, -10)) * DEG, azim * DEG);
     const ibl = this.fotorrealismo.ibl;
     const sun = direccionSolRasante(sunBase, ibl);
-    this.cielo.material.uniforms.sunPosition.value.copy(sun);
+    this.cielo.sunPosition.value.copy(sun);
     this.dirSol = sun.clone();
     this._intensidadSol = (ibl ? (0.15 + 2.65 * diaLuz) : (0.15 + 1.9 * diaLuz)) * (1 + 0.14 * horaDorada - 0.05 * mediodia) * mSol;
     const colSol = new THREE.Color('#fff4e0')
@@ -2455,7 +2464,7 @@ export class Escena3D {
   // y 'volumetrico' (AllWeatherJS: nubes volumétricas que siguen al clima; si el equipo no puede, queda el dinámico)
   setCielo(modo) {
     if (modo === 'volumetrico' && !cieloVolumetricoDisponible(this.renderer)) {
-      console.warn('[cielo] El cielo volumétrico necesita WebGL 2 con EXT_color_buffer_float; se usa el dinámico.');
+      console.warn('[cielo] El cielo volumétrico (AllWeatherJS GPU) requiere WebGPU nativo; se usa el dinámico TSL.');
       modo = 'dinamico';
     }
     this.modoCielo = modo === 'foto' ? 'foto' : modo === 'islas' ? 'islas' : modo === 'procedural' ? 'procedural' : modo === 'volumetrico' ? 'volumetrico' : 'dinamico';
@@ -2778,7 +2787,7 @@ export class Escena3D {
       this._colocarSol();
     }
 
-    // Pilar 5 + Mejora 2: ACESFilmic, sRGB, PCFShadowMap, órbita suave y EffectComposer (Bloom + SSAO + Color Grading)
+    // Pilar 5 + Mejora 2: ACESFilmic, sRGB, PCFShadowMap, órbita suave y RenderPipeline (Bloom + SSAO + Color Grading)
     aplicarPostprocesado(this.renderer, this.sol, this.o.controles, sig.post, {
       calidad: this.o.calidad,
       perfil: sig.perfil,
@@ -2994,8 +3003,8 @@ export class Escena3D {
     // El programa depende de adónde se dibuja (con efectos, a un búfer sin corrección de color): se compila para ese
     // (sin efectos pero con agua realista, para el búfer del agua, que es quien dibuja la escena)
     const r = this.renderer, antes = r.getRenderTarget(), w = this.lagosWatery, conEfectos = this.post.usaComposer();
-    const bufferAgua = !conEfectos && w && (w.activos.length || w._lamina) ? new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }) : null;
-    r.setRenderTarget(conEfectos ? this.post.composer.readBuffer : bufferAgua);
+    const bufferAgua = !conEfectos && w && (w.activos.length || w._lamina) ? new THREE.RenderTarget(1, 1, { type: THREE.HalfFloatType }) : null;
+    if (bufferAgua) r.setRenderTarget(bufferAgua);
     // El agua clásica de los lagos realistas está oculta, pero saldrá cuando un monte los tape: se prepara también
     const conAgua = w && w.estado === 'listo' && w.activos.length;
     if (conAgua) w._mostrarClasicos(new Set());
@@ -3012,7 +3021,7 @@ export class Escena3D {
     this.scene.traverse(o => { if (o.isMesh && !o.visible && (o.renderOrder <= -500 || o === this.cielo) && o.material) cielos.push([o, o.material]); });
     let listos;
     for (const [o] of cielos) o.material = null;
-    try { listos = r.compileAsync(this.scene, camara); } finally { r.setRenderTarget(antes); for (const [o, m] of cielos) o.material = m; }
+    try { listos = typeof r.compileAsync === 'function' ? r.compileAsync(this.scene, camara) : Promise.resolve(); } finally { r.setRenderTarget(antes); for (const [o, m] of cielos) o.material = m; }
     await Promise.race([listos, new Promise(res => setTimeout(res, maximo))]);
     if (bufferAgua) bufferAgua.dispose();
     fase('programas');
@@ -3049,15 +3058,17 @@ export class Escena3D {
       vistos.add(clave);
       muestra.set(o, { mascara: o.layers.mask, recorte: o.frustumCulled });
     });
-    const dibujar = r.renderBufferDirect;
+    const dibujar = typeof r.renderBufferDirect === 'function' ? r.renderBufferDirect : null;
     try {
       for (const o of muestra.keys()) { o.frustumCulled = false; o.layers.enable(0); }
-      r.renderBufferDirect = function (cam, escena, geo, mat, obj, grupo) {
-        if (!muestra.has(obj)) return dibujar.call(this, cam, escena, geo, mat, obj, grupo);
-        const rango = geo.drawRange, n = rango.count;
-        rango.count = -1; // el programa y sus texturas se preparan; el dibujo no llega a hacerse
-        try { return dibujar.call(this, cam, escena, geo, mat, obj, grupo); } finally { rango.count = n; }
-      };
+      if (dibujar) {
+        r.renderBufferDirect = function (cam, escena, geo, mat, obj, grupo) {
+          if (!muestra.has(obj)) return dibujar.call(this, cam, escena, geo, mat, obj, grupo);
+          const rango = geo.drawRange, n = rango.count;
+          rango.count = -1; // el programa y sus texturas se preparan; el dibujo no llega a hacerse
+          try { return dibujar.call(this, cam, escena, geo, mat, obj, grupo); } finally { rango.count = n; }
+        };
+      }
       if (this.csm) this.csm._turnoForzado = true;
       if (this.lagosWatery) this.lagosWatery.siempre = true;
       this.render(camara);
@@ -3065,7 +3076,7 @@ export class Escena3D {
       console.warn('[Escena3D] preparar:', e);
     } finally {
       if (this.lagosWatery) this.lagosWatery.siempre = false;
-      r.renderBufferDirect = dibujar;
+      if (dibujar) r.renderBufferDirect = dibujar;
       for (const [o, a] of muestra) { o.layers.mask = a.mascara; o.frustumCulled = a.recorte; }
       if (this.csm) this.csm._turnoForzado = true; // las sombras de ese fotograma salen incompletas: se rehacen todas
     }
@@ -3089,7 +3100,7 @@ export class Escena3D {
     if (cambio) this.renderer.setPixelRatio(base * this.resolucion.factor);
   }
 
-  // Render principal del motor (usa EffectComposer si aplica, y soporta comparador dividido en vivo)
+  // Render principal del motor (usa RenderPipeline si aplica, y soporta comparador dividido en vivo)
   render(camara) {
     if (!camara) return;
     this._ultimaCamara = camara;
@@ -4204,77 +4215,56 @@ export class Escena3D {
       this._matRocaRio = materialRoca('granito', 1.6, new THREE.Color('#a9aaa2')); // mojada: algo más oscura
     }
     if (!this._matEstelaRio) {
-      this._matEstelaRio = new THREE.ShaderMaterial({
-        transparent: true, depthWrite: false, side: THREE.DoubleSide,
-        uniforms: { uTiempo: this.tiempoAgua },
-        vertexShader: `
-          attribute float aFase;
-          attribute float aFuerza;
-          varying vec2 vUv;
-          varying float vFase;
-          varying float vFuerza;
-          void main() {
-            vUv = uv;
-            vFase = aFase;
-            vFuerza = aFuerza;
-            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-          }
-        `,
-        fragmentShader: `
-          uniform float uTiempo;
-          varying vec2 vUv;
-          varying float vFase;
-          varying float vFuerza;
-          float hash21(vec2 p) {
-            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-          }
-          float noise2(vec2 p) {
-            vec2 i = floor(p), f = fract(p);
-            f = f * f * (3.0 - 2.0 * f);
-            return mix(
-              mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-              mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
-              f.y
-            );
-          }
-          void main() {
-            // u en [-1, 1] lateral; v en [-0.28, 1.0] (negativo: choque frontal agua arriba; positivo: estela y remolinos agua abajo)
-            float u = (vUv.x - 0.5) * 2.0;
-            float au = abs(u);
-            float v = vUv.y * 1.28 - 0.28;
-            float t = uTiempo * (1.35 + vFuerza * 0.55) + vFase;
-
-            // 1) Ola frontal de impacto (bow wave) donde el agua choca con la cara anterior de la roca
-            float arcoFrente = exp(-pow((v + 0.05 - au * au * 0.26) * 8.5, 2.0)) * smoothstep(0.68, 0.16, au) * smoothstep(-0.28, -0.02, v);
-
-            // 2) Estela en V dividida que rodea ambos flancos de la roca
-            float centroBrazo = 0.22 + max(0.0, v) * 0.54;
-            float distBrazo = abs(au - centroBrazo);
-            float estelaV = exp(-pow(distBrazo / (0.11 + max(0.0, v) * 0.12), 2.0))
-                          * smoothstep(-0.06, 0.08, v) * smoothstep(1.0, 0.22, v);
-
-            // 3) Doble remolino turbulento contrarrotatorio en la zona de sombra detrás de la roca
-            vec2 pRem = vec2(au - 0.18, v - 0.24);
-            float rRem = length(pRem);
-            float ang = atan(pRem.y, pRem.x) + t * 2.6 * sign(u + 0.0001) + rRem * 7.5;
-            float espiral = 0.5 + 0.5 * sin(ang * 2.0 - rRem * 9.0);
-            float bolsaRem = smoothstep(0.42, 0.06, rRem) * smoothstep(0.04, 0.20, v) * smoothstep(0.86, 0.30, v);
-            float remolinos = bolsaRem * (0.45 + 0.55 * espiral);
-
-            // Ruido animado que rompe la espuma en hilos orgánicos
-            float n1 = noise2(vec2(u * 6.5, v * 3.2 - t * 1.6));
-            float n2 = noise2(vec2(u * 14.0 + n1 * 1.4, v * 6.5 - t * 2.6));
-            float espuma = (arcoFrente * 0.95 + estelaV * (0.5 + 0.6 * n1) + remolinos * 0.42 * n2);
-            espuma *= smoothstep(0.34, 0.74, n1 * 0.55 + n2 * 0.45 + arcoFrente * 0.48);
-
-            float fadeBorde = smoothstep(1.0, 0.72, au) * smoothstep(1.0, 0.76, v) * smoothstep(-0.28, -0.14, v);
-            float alpha = clamp(espuma * fadeBorde * (0.5 + vFuerza * 0.3), 0.0, 0.78);
-            if (alpha < 0.015) discard;
-            vec3 col = mix(vec3(0.76, 0.91, 0.94), vec3(0.96, 0.99, 1.0), clamp(arcoFrente * 0.8 + n2 * 0.65, 0.0, 1.0));
-            gl_FragColor = vec4(col, alpha);
-          }
-        `
+      const tiempoAguaRef = this.tiempoAgua;
+      const uT = uniform(tiempoAguaRef.value || 0).onFrameUpdate(() => tiempoAguaRef.value || 0);
+      const mat = new THREE.MeshBasicNodeMaterial({
+        transparent: true, depthWrite: false, side: THREE.DoubleSide
       });
+      const aFase = attribute('aFase', 'float');
+      const aFuerza = attribute('aFuerza', 'float');
+      mat.fragmentNode = Fn(() => {
+        const uvC = uv();
+        const u = uvC.x.sub(0.5).mul(2.0);
+        const au = abs(u);
+        const v = uvC.y.mul(1.28).sub(0.28);
+        const t = uT.mul(float(1.35).add(aFuerza.mul(0.55))).add(aFase);
+
+        const arcoFrente = exp(pow(v.add(0.05).sub(au.mul(au).mul(0.26)).mul(8.5), 2.0).negate())
+          .mul(smoothstep(0.68, 0.16, au))
+          .mul(smoothstep(-0.28, -0.02, v));
+
+        const centroBrazo = float(0.22).add(max(float(0.0), v).mul(0.54));
+        const distBrazo = abs(au.sub(centroBrazo));
+        const estelaV = exp(pow(distBrazo.div(float(0.11).add(max(float(0.0), v).mul(0.12))), 2.0).negate())
+          .mul(smoothstep(-0.06, 0.08, v))
+          .mul(smoothstep(1.0, 0.22, v));
+
+        const pRem = vec2(au.sub(0.18), v.sub(0.24));
+        const rRem = length(pRem);
+        const ang = atan(pRem.y, pRem.x).add(t.mul(2.6).mul(sign(u.add(0.0001)))).add(rRem.mul(7.5));
+        const espiral = float(0.5).add(sin(ang.mul(2.0).sub(rRem.mul(9.0))).mul(0.5));
+        const bolsaRem = smoothstep(0.42, 0.06, rRem)
+          .mul(smoothstep(0.04, 0.20, v))
+          .mul(smoothstep(0.86, 0.30, v));
+        const remolinos = bolsaRem.mul(float(0.45).add(espiral.mul(0.55)));
+
+        const n1 = ruido2TSL(vec2(u.mul(6.5), v.mul(3.2).sub(t.mul(1.6))));
+        const n2 = ruido2TSL(vec2(u.mul(14.0).add(n1.mul(1.4)), v.mul(6.5).sub(t.mul(2.6))));
+        const espumaBase = arcoFrente.mul(0.95)
+          .add(estelaV.mul(float(0.5).add(n1.mul(0.6))))
+          .add(remolinos.mul(0.42).mul(n2));
+        const espuma = espumaBase.mul(smoothstep(0.34, 0.74, n1.mul(0.55).add(n2.mul(0.45)).add(arcoFrente.mul(0.48))));
+
+        const fadeBorde = smoothstep(1.0, 0.72, au)
+          .mul(smoothstep(1.0, 0.76, v))
+          .mul(smoothstep(-0.28, -0.14, v));
+        const alpha = clamp(espuma.mul(fadeBorde).mul(float(0.5).add(aFuerza.mul(0.3))), 0.0, 0.78);
+        If(alpha.lessThan(0.015), () => { Discard(); });
+        const col = mix(vec3(0.76, 0.91, 0.94), vec3(0.96, 0.99, 1.0), clamp(arcoFrente.mul(0.8).add(n2.mul(0.65)), 0.0, 1.0));
+        return vec4(col, alpha);
+      })();
+      mat.userData.tslTipo = 'estela-rio';
+      this._matEstelaRio = conUniformsCompat(mat, { uTiempo: uT });
     }
     if (!this._texGotaRio) {
       const cv = document.createElement('canvas');

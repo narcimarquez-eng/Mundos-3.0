@@ -11,7 +11,8 @@
 //  · Transparentes (su orden de dibujo importa), instanciadas, con esqueleto, multimaterial, ocultas, con hijos,
 //    con datos en userData o con un shader propio (salvo material.userData.unible: su shader solo usa la posición
 //    del mundo).
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { esMaterialPersonalizadoTSL } from './tsl-ayuda.js';
 
 // Elementos del motor cuyos constructores marcan sus partes móviles
 export const TIPOS_UNIBLES = new Set([
@@ -28,9 +29,10 @@ function sinDatos(o) {
 }
 
 function materialUnible(m) {
-  if (!m || Array.isArray(m) || m.transparent || m.isShaderMaterial) return false;
-  const propio = Object.prototype.hasOwnProperty.call(m, 'onBeforeCompile');
-  return !propio || !!(m.userData && m.userData.unible);
+  if (!m || Array.isArray(m) || m.transparent) return false;
+  if (m.userData && m.userData.unible) return true;
+  if (m.isShaderMaterial || Object.prototype.hasOwnProperty.call(m, 'onBeforeCompile')) return false;
+  return !esMaterialPersonalizadoTSL(m);
 }
 
 function unible(o) {

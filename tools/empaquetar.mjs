@@ -106,17 +106,24 @@ export async function empaquetar(salida) {
   inyectados.forEach(entradaDe);
   // three para los guiones clásicos que lo importan en marcha (import('three/addons/…') en js/casas-glb.js): el
   // importmap los lleva a la misma copia; dos copias de three en la página romperían los instanceof
-  const three = new Map([['three', 'three']]);
+  const three = new Map([['three', 'three'], ['three/webgpu', 'three-webgpu'], ['three/tsl', 'three-tsl']]);
   for (const f of archivos(path.join(RAIZ, 'js'), /\.js$/)) {
-    if (f.includes(`${path.sep}vendor${path.sep}`)) continue;
+    if (f.includes(`${path.sep}vendor${path.sep}`)) {
+      if (!f.includes(`${path.sep}allweatherjs${path.sep}gpu${path.sep}`) && !f.endsWith(`${path.sep}wateryjs${path.sep}src${path.sep}gpu.js`)) continue;
+    }
     for (const m of leer(f).matchAll(/\bimport\('(three\/addons\/[^']+)'\)/g)) three.set(m[1], 'three-' + path.basename(m[1], '.js'));
   }
-  for (const [id, n] of three) entradas.set(n, { codigo: `export * from ${JSON.stringify(id)};`, dir: RAIZ });
+  for (const [id, n] of three) {
+    const src = id === 'three' ? 'three/webgpu' : id;
+    entradas.set(n, { codigo: `export * from ${JSON.stringify(src)};`, dir: RAIZ });
+  }
 
   // --- 2. Paquete ---
+  const threeWebgpuPath = path.join(RAIZ, 'node_modules/three/build/three.webgpu.js');
   const virtual = {
     name: 'entradas',
     setup(b) {
+      b.onResolve({ filter: /^three$/ }, () => ({ path: threeWebgpuPath }));
       b.onResolve({ filter: /^entrada:/ }, a => { const e = entradas.get(a.path.slice(8)); return e.archivo ? { path: e.archivo } : { path: a.path.slice(8), namespace: 'pagina' }; });
       b.onLoad({ filter: /.*/, namespace: 'pagina' }, a => { const e = entradas.get(a.path); return { contents: e.codigo, loader: 'js', resolveDir: e.dir }; });
     }

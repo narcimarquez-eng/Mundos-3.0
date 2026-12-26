@@ -205,19 +205,26 @@ const rutaMundos = r => (typeof r === 'string' && r && !/^([a-z][a-z0-9+.-]*:|\/
     if (cambio.soloTinte && cambio.encalado) {
       // Encalado de color: tiñe solo lo claro y poco saturado (la cal de las paredes), no tejas, madera ni rejas
       const ti = cambio.tinte || [1, 1, 1];
-      const u = { uTinteCal: { value: new THREE.Color(ti[0], ti[1], ti[2]) } };
-      m.onBeforeCompile = sh => {
-        sh.uniforms.uTinteCal = u.uTinteCal;
-        sh.fragmentShader = 'uniform vec3 uTinteCal;\n' + sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
-          {
-            vec3 cc = diffuseColor.rgb;
-            float l = dot(cc, vec3(0.299, 0.587, 0.114));
-            float sat = max(cc.r, max(cc.g, cc.b)) - min(cc.r, min(cc.g, cc.b));
-            float cal = smoothstep(0.22, 0.5, l) * (1.0 - smoothstep(0.06, 0.18, sat));
-            diffuseColor.rgb = mix(cc, cc * uTinteCal, cal);
-          }`);
-      };
-      m.customProgramCacheKey = () => 'encalado';
+      const TSL = THREE.TSL;
+      if (TSL && THREE.MeshStandardNodeMaterial) {
+        const uTinteCal = TSL.uniform(new THREE.Color(ti[0], ti[1], ti[2]));
+        const nm = m.isNodeMaterial ? m : new THREE.MeshStandardNodeMaterial({
+          name: m.name, color: m.color, map: m.map, normalMap: m.normalMap, normalScale: m.normalScale,
+          roughness: m.roughness, roughnessMap: m.roughnessMap, metalness: m.metalness, metalnessMap: m.metalnessMap,
+          aoMap: m.aoMap, aoMapIntensity: m.aoMapIntensity, side: m.side, alphaTest: m.alphaTest,
+          transparent: m.transparent, opacity: m.opacity, vertexColors: m.vertexColors
+        });
+        nm.colorNode = TSL.Fn(() => {
+          const cc = TSL.materialColor.rgb;
+          const l = TSL.dot(cc, TSL.vec3(0.299, 0.587, 0.114));
+          const sat = TSL.max(cc.r, TSL.max(cc.g, cc.b)).sub(TSL.min(cc.r, TSL.min(cc.g, cc.b)));
+          const cal = TSL.smoothstep(0.22, 0.5, l).mul(TSL.float(1.0).sub(TSL.smoothstep(0.06, 0.18, sat)));
+          return TSL.mix(cc, cc.mul(uTinteCal), cal);
+        })();
+        nm.userData = Object.assign({}, m.userData, { tslTipo: 'encalado' });
+        matCache.set(clave, nm);
+        return nm;
+      }
       matCache.set(clave, m);
       return m;
     }

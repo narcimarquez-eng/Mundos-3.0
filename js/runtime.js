@@ -12,13 +12,14 @@
 //   const mundo = await crearMundo({ contenedor: document.getElementById('vista') });
 //   await mundo.cargarBlueprint('mundos/mi-mundo.blueprint.json');
 //   mundo.alFotograma(dt => { /* lógica de la aplicación */ });
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { Escena3D } from './escena-3d.js';
 import { crearMundoAPI } from './api.js';
 import { calidadDispositivo } from './calidad-dispositivo.js';
+import { crearRendererWebGPU } from './motor-webgpu.js';
 
-export const VERSION_RUNTIME = '1.0.0';
+export const VERSION_RUNTIME = '3.0.0';
 
 const SCRIPTS_REQUERIDOS = ['Escenario', 'Almacen'];
 
@@ -45,7 +46,7 @@ export async function crearMundo(opciones) {
   }
   const E = window.Escenario, A = window.Almacen;
 
-  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  const renderer = await crearRendererWebGPU({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, o.calidad === 'alta' ? 2 : 1.5));
   renderer.shadowMap.enabled = o.calidad !== 'baja';
   renderer.shadowMap.type = THREE.PCFShadowMap;

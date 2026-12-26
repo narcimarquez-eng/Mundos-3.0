@@ -117,10 +117,7 @@ function enMarco(lamina, m) {
 
 export function wateryDisponible(renderer) {
   try {
-    if (!renderer || !renderer.isWebGLRenderer || !renderer.capabilities.isWebGL2) return false;
-    if (renderer.capabilities.logarithmicDepthBuffer) return false;
-    const ext = renderer.extensions;
-    return ext.has('EXT_color_buffer_float') || ext.has('EXT_color_buffer_half_float');
+    return esWebGPUNativo(renderer);
   } catch (_) { return false; }
 }
 
@@ -568,16 +565,17 @@ export class LagosWatery {
     // Sin efectos (destino nulo) se dibuja siempre: directo a la pantalla, la niebla y los bordes salen algo distintos y
     // se notaría el salto al girar. `siempre` lo pone Escena3D._calentar al preparar la escena
     if (destino && !this.siempre && !this.aLaVista(camara)) return false;
-    const info = this.e.renderer.info, auto = info.autoReset;
+    const info = this.e.renderer && this.e.renderer.info;
+    const auto = info ? info.autoReset : false;
     try {
       // cuenta el fotograma entero (escena + pasadas del agua) en renderer.info, no solo la última pasada
-      if (auto) info.reset();
-      info.autoReset = false;
+      if (info && auto && typeof info.reset === 'function') info.reset();
+      if (info) info.autoReset = false;
       this.agua.render(scene, camara, this._tiempo, destino);
-      info.autoReset = auto;
+      if (info) info.autoReset = auto;
       return true;
     } catch (err) {
-      info.autoReset = auto;
+      if (info) info.autoReset = auto;
       console.warn('WateryJS falló al dibujar; se vuelve al agua clásica:', err);
       this.estado = 'fallido'; this.error = String(err && err.message || err);
       this.activos = []; this._mostrarClasicos(new Set());

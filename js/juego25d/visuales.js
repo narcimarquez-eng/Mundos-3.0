@@ -1,31 +1,38 @@
 // Detalles visuales del juego 2.5D: luz de contorno del robot, sombra de contacto, estela del impulso, escudo, partículas
 // de ambiente, el fantasma del récord, las bolas de hielo de la jefa y los fuegos artificiales de la meta.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, float, vec2, vec3, vec4, uniform, texture, varying, attribute, uv,
+  positionView, normalView, positionLocal,
+  abs, dot, normalize, pow, sin, cos, mod, max, min, clamp, mix, smoothstep,
+  materialColor, materialEmissive
+} from 'three/tsl';
+import { convertirANodeMaterial, crearGeometriaSpritesInstanciados } from '../tsl-ayuda.js';
 import { crearSombraBajo } from '../criaturas.js';
 import { formaEstrella } from '../piezas-juego.js';
 
 // Contorno luminoso (fresnel) en los materiales de un modelo: lo separa del fondo, sobre todo de noche y en calidad baja
 export function ponerContorno(raiz, color, fuerza) {
-  const u = { uContorno: { value: new THREE.Color(color) }, uFuerzaContorno: { value: fuerza } }, hechos = new Set();
+  const uContorno = uniform(new THREE.Color(color));
+  const uFuerzaContorno = uniform(fuerza);
+  const hechos = new Map();
   raiz.traverse(o => {
     if (!o.isMesh) return;
-    for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
-      if (hechos.has(m) || !m.isMeshStandardMaterial) continue;
-      hechos.add(m);
-      const antes = m.onBeforeCompile;
-      m.onBeforeCompile = (s, r) => {
-        if (antes) antes.call(m, s, r);
-        Object.assign(s.uniforms, u);
-        s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nuniform vec3 uContorno; uniform float uFuerzaContorno;')
-          .replace('#include <opaque_fragment>', `float cBorde = pow(1.0 - clamp(abs(dot(normalize(normal), normalize(vViewPosition))), 0.0, 1.0), 2.4);
-          outgoingLight += uContorno * uFuerzaContorno * cBorde + diffuseColor.rgb * uFuerzaContorno * 0.16;
-          #include <opaque_fragment>`);
-      };
-      m.customProgramCacheKey = () => 'contorno25d';
-      m.needsUpdate = true;
-    }
+    const convertir = m => {
+      if (!m || !m.isMeshStandardMaterial) return m;
+      if (hechos.has(m)) return hechos.get(m);
+      const nm = convertirANodeMaterial(m, THREE.MeshStandardNodeMaterial);
+      const cBorde = pow(float(1.0).sub(clamp(abs(dot(normalize(normalView), normalize(positionView.negate()))), 0.0, 1.0)), 2.4);
+      nm.emissiveNode = materialEmissive
+        .add(uContorno.mul(uFuerzaContorno).mul(cBorde))
+        .add(materialColor.rgb.mul(uFuerzaContorno).mul(0.16));
+      nm.userData.tslTipo = 'contorno25d';
+      hechos.set(m, nm);
+      return nm;
+    };
+    o.material = Array.isArray(o.material) ? o.material.map(convertir) : convertir(o.material);
   });
-  return u;
+  return { uContorno, uFuerzaContorno };
 }
 
 // Sombra redonda del robot: se queda en el suelo mientras salta y se encoge con la altura (enseña dónde va a caer)
@@ -77,14 +84,22 @@ export class Estela {
 // Escudo de la racha: una burbuja que brilla en el borde y se rompe al recibir un golpe
 export class Escudo {
   constructor(scene) {
-    this.u = { uT: { value: 0 }, uN: { value: 0 } };
-    this.m = new THREE.Mesh(new THREE.SphereGeometry(1.45, 28, 18), new THREE.ShaderMaterial({
-      uniforms: this.u, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-      vertexShader: 'varying vec3 vN; varying vec3 vV; varying vec3 vP; void main(){ vec4 m = modelViewMatrix * vec4(position, 1.0); vN = normalize(normalMatrix * normal); vV = normalize(-m.xyz); vP = position; gl_Position = projectionMatrix * m; }',
-      fragmentShader: `uniform float uT; uniform float uN; varying vec3 vN; varying vec3 vV; varying vec3 vP;
-        void main(){ float f = pow(1.0 - max(dot(vN, vV), 0.0), 2.6); float o = 0.5 + 0.5 * sin(vP.y * 7.0 - uT * 4.0);
-          gl_FragColor = vec4(mix(vec3(0.3, 0.75, 1.0), vec3(1.0, 0.86, 0.45), o * 0.5), 1.0) * (f * (0.75 + 0.25 * o) + 0.03) * uN; }`
-    }));
+    const uT = uniform(0);
+    const uN = uniform(0);
+    this.u = { uT, uN };
+    const mat = new THREE.MeshBasicNodeMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false
+    });
+    mat.colorNode = Fn(() => {
+      const f = pow(float(1.0).sub(max(dot(normalize(normalView), normalize(positionView.negate())), 0.0)), 2.6);
+      const o = sin(positionLocal.y.mul(7.0).sub(uT.mul(4.0))).mul(0.5).add(0.5);
+      return mix(vec3(0.3, 0.75, 1.0), vec3(1.0, 0.86, 0.45), o.mul(0.5))
+        .mul(f.mul(float(0.75).add(o.mul(0.25))).add(0.03))
+        .mul(uN);
+    })();
+    mat.uniforms = this.u;
+    mat.userData.tslTipo = 'escudo-25d';
+    this.m = new THREE.Mesh(new THREE.SphereGeometry(1.45, 28, 18), mat);
     this.m.scale.set(0.85, 1, 0.85); this.m.renderOrder = 6; this.m.visible = false; scene.add(this.m);
   }
   actualizar(dt, t, c, z, puesto) {
@@ -93,7 +108,7 @@ export class Escudo {
   }
 }
 
-// Partículas de ambiente alrededor de la cámara: pétalos, hojas, luciérnagas o ascuas (un solo dibujo de puntos)
+// Partículas de ambiente alrededor de la cámara: pétalos, hojas, luciérnagas o ascuas (instanced Sprites TSL)
 const AMBIENTES = {
   petalos: { n: 70, color: '#ffc4d8', tam: 0.17, v: [-0.9, -0.55, 0.15], vaiven: 0.9, op: 0.9 },
   hojas: { n: 60, color: '#e8a045', tam: 0.19, v: [-1.1, -0.7, 0.2], vaiven: 1.1, op: 0.9 },
@@ -109,23 +124,64 @@ function texParticula(brilla) {
 export function crearAmbiente(scene, tipo) {
   const A = AMBIENTES[tipo];
   if (!A) return null;
-  const n = A.n, pos = new Float32Array(n * 3), sem = new Float32Array(n), geo = new THREE.BufferGeometry(), L = [38, 20, 16];
+  const n = A.n, pos = new Float32Array(n * 3), sem = new Float32Array(n), L = [38, 20, 16];
   for (let i = 0; i < n; i++) { for (let k = 0; k < 3; k++) pos[i * 3 + k] = Math.random() * L[k]; sem[i] = Math.random(); }
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3)); geo.setAttribute('sem', new THREE.BufferAttribute(sem, 1));
-  const u = { uT: { value: 0 }, uC: { value: new THREE.Vector3() }, uL: { value: new THREE.Vector3(...L) }, uV: { value: new THREE.Vector3(...A.v) }, uTam: { value: A.tam }, uAlto: { value: 400 },
-    uVaiven: { value: A.vaiven }, uColor: { value: new THREE.Color(A.color) }, uOp: { value: A.op }, uBrilla: { value: A.brilla ? 1 : 0 }, uLuz: { value: 1 }, uMapa: { value: texParticula(A.brilla) } };
-  const m = new THREE.Points(geo, new THREE.ShaderMaterial({
-    uniforms: u, transparent: true, depthWrite: false, blending: A.brilla ? THREE.AdditiveBlending : THREE.NormalBlending,
-    vertexShader: `attribute float sem; uniform float uT, uTam, uAlto, uVaiven; uniform vec3 uC, uL, uV; varying float vA; varying float vS;
-      void main(){ vec3 p = position + uV * uT * (0.6 + sem * 0.8); p.x += sin(uT * (0.7 + sem) + sem * 40.0) * uVaiven; p.y += cos(uT * (0.5 + sem) + sem * 70.0) * uVaiven * 0.5;
-        p = mod(p - uC + uL * 0.5, uL) - uL * 0.5; vec3 b = abs(p) / (uL * 0.5); vA = 1.0 - smoothstep(0.75, 1.0, max(b.x, max(b.y, b.z)));
-        vS = sem; vec4 q = viewMatrix * vec4(p + uC, 1.0); gl_Position = projectionMatrix * q; gl_PointSize = uTam * (0.7 + sem * 0.7) * uAlto / max(0.5, -q.z); }`,
-    fragmentShader: `uniform sampler2D uMapa; uniform vec3 uColor; uniform float uOp, uT, uBrilla, uLuz; varying float vA; varying float vS;
-      void main(){ float g = (1.0 - uBrilla) * (uT * (0.8 + vS) + vS * 6.0); vec2 q = gl_PointCoord - 0.5; q = mat2(cos(g), -sin(g), sin(g), cos(g)) * q; q.x /= mix(0.35 + 0.65 * abs(cos(uT * (1.0 + vS) + vS * 9.0)), 1.0, uBrilla);
-        if (abs(q.x) > 0.5 || abs(q.y) > 0.5) discard;
-        float a = texture2D(uMapa, q + 0.5).a * vA * uOp * mix(1.0, 0.35 + 0.65 * sin(uT * (1.5 + vS * 2.0) + vS * 30.0), uBrilla); if (a < 0.02) discard;
-        gl_FragColor = vec4(uColor * (0.8 + vS * 0.4) * mix(uLuz, 1.0, uBrilla), a); }`
-  }));
+  const geo = crearGeometriaSpritesInstanciados(n, [
+    ['aPos', pos, 3],
+    ['sem', sem, 1]
+  ]);
+  const mapaTex = texParticula(A.brilla);
+  const tMapa = texture(mapaTex);
+  const u = {
+    uT: uniform(0),
+    uC: uniform(new THREE.Vector3()),
+    uL: uniform(new THREE.Vector3(...L)),
+    uV: uniform(new THREE.Vector3(...A.v)),
+    uTam: uniform(A.tam),
+    uAlto: uniform(400),
+    uVaiven: uniform(A.vaiven),
+    uColor: uniform(new THREE.Color(A.color)),
+    uOp: uniform(A.op),
+    uBrilla: uniform(A.brilla ? 1 : 0),
+    uLuz: uniform(1),
+    uMapa: tMapa
+  };
+  const aPos = attribute('aPos', 'vec3');
+  const aSem = attribute('sem', 'float');
+  const pWrapped = Fn(() => {
+    const p = aPos.add(u.uV.mul(u.uT).mul(float(0.6).add(aSem.mul(0.8)))).toVar();
+    p.x.addAssign(sin(u.uT.mul(float(0.7).add(aSem)).add(aSem.mul(40.0))).mul(u.uVaiven));
+    p.y.addAssign(cos(u.uT.mul(float(0.5).add(aSem)).add(aSem.mul(70.0))).mul(u.uVaiven).mul(0.5));
+    return mod(p.sub(u.uC).add(u.uL.mul(0.5)), u.uL).sub(u.uL.mul(0.5));
+  })();
+  const bFade = abs(pWrapped).div(u.uL.mul(0.5));
+  const vA = varying(float(1.0).sub(smoothstep(0.75, 1.0, max(bFade.x, max(bFade.y, bFade.z)))), 'vAmbA');
+  const vS = varying(aSem, 'vAmbS');
+
+  const mat = new THREE.SpriteNodeMaterial({
+    transparent: true, depthWrite: false, sizeAttenuation: true, fog: false,
+    blending: A.brilla ? THREE.AdditiveBlending : THREE.NormalBlending
+  });
+  mat.positionNode = pWrapped.add(u.uC);
+  mat.scaleNode = u.uTam.mul(float(0.7).add(aSem.mul(0.7)));
+  mat.rotationNode = float(1.0).sub(u.uBrilla).mul(u.uT.mul(float(0.8).add(aSem)).add(aSem.mul(6.0)));
+  mat.colorNode = u.uColor.mul(float(0.8).add(vS.mul(0.4))).mul(mix(u.uLuz, 1.0, u.uBrilla));
+  mat.opacityNode = Fn(() => {
+    const q = uv().sub(0.5).toVar();
+    const squash = mix(float(0.35).add(abs(cos(u.uT.mul(float(1.0).add(vS)).add(vS.mul(9.0)))).mul(0.65)), 1.0, u.uBrilla);
+    q.x.divAssign(squash);
+    If(abs(q.x).greaterThan(0.5).or(abs(q.y).greaterThan(0.5)), () => { Discard(); });
+    const titila = mix(1.0, float(0.35).add(sin(u.uT.mul(float(1.5).add(vS.mul(2.0))).add(vS.mul(30.0))).mul(0.65)), u.uBrilla);
+    const a = tMapa.sample(q.add(0.5)).a.mul(vA).mul(u.uOp).mul(titila);
+    If(a.lessThan(0.02), () => { Discard(); });
+    return a;
+  })();
+  mat.uniforms = u;
+  mat.userData.tslTipo = 'ambiente-25d-' + tipo;
+
+  const m = new THREE.Sprite(mat);
+  m.geometry = geo;
+  m.count = n;
   m.frustumCulled = false; m.renderOrder = 5; m.name = 'ambiente-' + tipo; scene.add(m);
   return { m, u, actualizar(t, x, y, z, altoPx, luz) { u.uT.value = t; u.uC.value.set(x, y + 3, z - 2); u.uAlto.value = altoPx * 1.37; u.uLuz.value = luz; } };
 }

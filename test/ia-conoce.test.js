@@ -14,6 +14,7 @@ const STUB = 'data:text/javascript,' + encodeURIComponent(`
 `);
 register('data:text/javascript,' + encodeURIComponent(`
   export async function resolve(spec, ctx, next) {
+    if (spec === 'three/webgpu' || spec === 'three/tsl') return next(spec, ctx);
     if (spec === 'three' || spec.startsWith('three/')) return { url: ${JSON.stringify(STUB)}, shortCircuit: true };
     return next(spec, ctx);
   }

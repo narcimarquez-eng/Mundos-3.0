@@ -2139,9 +2139,11 @@
     tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
     tex.generateMipmaps = true;
-    const maxAniso = renderer && renderer.capabilities && typeof renderer.capabilities.getMaxAnisotropy === 'function'
-      ? renderer.capabilities.getMaxAnisotropy()
-      : 1;
+    const maxAniso = renderer && typeof renderer.getMaxAnisotropy === 'function'
+      ? renderer.getMaxAnisotropy()
+      : (renderer && renderer.capabilities && typeof renderer.capabilities.getMaxAnisotropy === 'function'
+        ? renderer.capabilities.getMaxAnisotropy()
+        : 4);
     tex.anisotropy = Math.max(1, Math.min(8, maxAniso));
     tex.needsUpdate = true;
     return tex;
@@ -2186,282 +2188,254 @@
     }
 
     const alphaTest = opts.alphaTest != null ? opts.alphaTest : (esLejana ? 0.28 : (meta.id === 'bambu' || meta.id === 'juncos' ? 0.30 : 0.30));
+    const TSL = THREE.TSL;
+    const usaTSL = !!(TSL && THREE.MeshLambertNodeMaterial);
+    const MatClase = usaTSL ? THREE.MeshLambertNodeMaterial : THREE.MeshLambertMaterial;
     const mat = esGeo3D
-      ? new THREE.MeshLambertMaterial({
-          vertexColors: true,
+      ? new MatClase({
+          vertexColors: !(esGeo3D && usaTSL),
           side: THREE.DoubleSide
         })
-      : new THREE.MeshLambertMaterial({
-          map: tex,
+      : new MatClase({
           vertexColors: true,
           side: THREE.DoubleSide,
           alphaTest
         });
+    if (!esGeo3D && !usaTSL) mat.map = tex;
 
     const altoUniform = esLejana ? meta.altoBase * 1.15 : meta.altoBase;
     const swayUniform = opts.swayAmp != null ? opts.swayAmp : (esLejana ? meta.swayAmp * 1.15 : meta.swayAmp);
     const pushAmp = (opts && opts.pushAmp != null) ? opts.pushAmp : (meta.pushAmp || 0.24);
-    const uTime = terrainU.uTime || { value: 0 };
-    const uHeroXZ = terrainU.uHeroXZ || { value: new THREE.Vector2(0, 0) };
-    const uSwayAmp = { value: swayUniform };
-    const uSwayFreq = { value: meta.swayFreq };
-    const uAltoBase = { value: altoUniform };
-    const uFadeInStart = { value: sinFadeDistancia ? -10.0 : (opts.fadeInStart != null ? opts.fadeInStart : -2.0) };
-    const uFadeInEnd = { value: sinFadeDistancia ? -9.0 : (opts.fadeInEnd != null ? opts.fadeInEnd : -1.0) };
-    const uFadeStart = { value: sinFadeDistancia ? 99990.0 : (opts.fadeStart != null ? opts.fadeStart : (esLejana ? 72.0 : 25.5)) };
-    const uFadeEnd = { value: sinFadeDistancia ? 99999.0 : (opts.fadeEnd != null ? opts.fadeEnd : (esLejana ? 92.0 : 36.0)) };
-    // Las sombras de las briznas pueden acabar antes que la hierba (js/pradera.js)
-    const uFadeStartSombra = { value: opts.sombraFadeStart != null ? opts.sombraFadeStart : uFadeStart.value };
-    const uFadeEndSombra = { value: opts.sombraFadeEnd != null ? opts.sombraFadeEnd : uFadeEnd.value };
-    const uNubesSombra = terrainU.uNubesSombra || { value: 0 };
-    const uEstiloZelda = terrainU.uEstiloZelda || { value: 0 };
+    const uTimeRef = terrainU.uTime || { value: 0 };
+    const uHeroRef = terrainU.uHeroXZ || { value: new THREE.Vector2(0, 0) };
+    const uNubesRef = terrainU.uNubesSombra || { value: 0 };
+    const uZeldaRef = terrainU.uEstiloZelda || { value: 0 };
     const esCueva = meta.id === 'hierbaCueva';
-    // Hierba pisada (js/hierba-pisada.js): solo en las matas cercanas y si la pradera da la textura de huellas
-    const uPisada = !esLejana && terrainU.uPisada ? terrainU.uPisada : null;
+    const uPisadaRef = !esLejana && terrainU.uPisada ? terrainU.uPisada : null;
+    const uPisadaVivaRef = !esLejana && terrainU.uPisadaViva ? terrainU.uPisadaViva : null;
     const flexPisada = { bambu: 0.3, juncos: 0.6, trigo: 0.85 }[meta.id] || 1;
-    // Lo que cambia de una especie a otra va aquí y no escrito en el shader: así comparten programa (compilarlo es
-    // lo que más tarda al cargar). x, y: largo de las briznas · z: cuánto las aparta el héroe · w: cuánto se tumban
-    const uFormaMata = { value: meta.id === 'flores' ? new THREE.Vector4(0.72, 1.18, Number(pushAmp), flexPisada) : new THREE.Vector4(0.52, 1.28, Number(pushAmp), flexPisada) };
+    const formaVec = meta.id === 'flores'
+      ? new THREE.Vector4(0.72, 1.18, Number(pushAmp), flexPisada)
+      : new THREE.Vector4(0.52, 1.28, Number(pushAmp), flexPisada);
 
-    const bloqueDesplazamientoViento = [
-      '#ifdef USE_INSTANCING',
-      'vec4 wPosG = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);',
-      '#else',
-      'vec4 wPosG = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);',
-      '#endif',
-      'float dHeroG = length(wPosG.xz - uHeroXZ);',
-      sinFadeDistancia
-        ? 'float edgeF = 1.0;'
-        : 'float inF = smoothstep(uFadeInStart, uFadeInEnd, dHeroG);\nfloat edgeF = inF * (1.0 - smoothstep(uFadeStart, uFadeEnd, dHeroG'
-          // a lo lejos cada mata acaba a una distancia distinta: la pradera se va aclarando en vez de cortarse
-          + (esLejana ? ' + (uFadeEnd - 50.0) * 0.55 * fract(sin(dot(wPosG.xz, vec2(41.31, 17.77))) * 9137.31)' : '') + '));',
-      // Cada mata sale distinta sin gastar más piezas: abierta o cerrada, tiesa o vencida, y cada brizna con su giro,
-      // su largo y su tono según el sitio donde crece
-      esGeo3D ? 'vec2 latB = aLat;' : '',
-      esGeo3D && !esCueva ? [
-        'float azM = fract(sin(dot(wPosG.xz, vec2(12.9898, 78.233))) * 43758.5453), azM2 = fract(azM * 57.31 + 0.17);',
-        'vec3 azB = fract(sin(vec3(aBlade.y * 7.13 + azM * 91.7) + vec3(0.0, 2.1, 4.7)) * vec3(437.585, 284.13, 197.31));',
-        'float giB = (azB.x - 0.5) * 2.4, coB = cos(giB), siB = sin(giB);',
-        'mat2 roB = mat2(coB, siB, -siB, coB);',
-        'float laB = mix(uFormaMata.x, uFormaMata.y, azB.y);\nif (aBlade.y > 9.0) laB = 0.70 + 0.22 * azB.y;', // las espigas, sin pasarse de altas
-        'transformed.xz = aRaiz * mix(0.68, 1.42, azM) + roB * (transformed.xz - aRaiz) * laB * mix(0.55, 1.5, azM2);',
-        'transformed.y *= laB * mix(1.10, 0.86, azM2);',
-        'latB = roB * latB;'
-      ].join('\n') : '',
-      esGeo3D ? `transformed.xz += latB * (${esLejana ? '0.5' : '1.5'} * smoothstep(5.0, ${esLejana ? '110.0' : '42.0'}, dHeroG));` : '',
-      esGeo3D && !esCueva && !esLejana ? 'if (aBlade.y > 9.0 && azM < 0.66) { transformed = vec3(0.0); edgeF = 0.0; }' : '', // mata sin espigas
-      'transformed.y *= edgeF;',
-      'transformed.xz *= (0.48 + 0.52 * edgeF);',
-      esGeo3D
-        ? 'float hFlex = clamp(aBlade.x, 0.0, 1.0);\nfloat faseBrizna = aBlade.y;'
-        : 'float hFlex = clamp(position.y / max(0.05, uAltoBase), 0.0, 1.0);\nfloat faseBrizna = 0.0;',
-      'float bend = hFlex * hFlex * edgeF;',
-      'float faseInst = fract(sin(dot(wPosG.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831;',
-      'float ola = sin(uTime * uSwayFreq - wPosG.x * 0.21 - wPosG.z * 0.16);',
-      'float rafaga = cos(uTime * (uSwayFreq * 1.52) + wPosG.x * 0.54 - wPosG.z * 0.43 + faseInst * 0.25 + faseBrizna * 0.18) * 0.36;',
-      'float trino = sin(uTime * (uSwayFreq * 2.85) + faseInst + faseBrizna) * 0.18;',
-      'float vientoTotal = ola + rafaga + trino;',
-      uPisada ? [
-        'vec2 pisV = vec2(0.0);',
-        'if (uPisadaViva > 0.5 && dHeroG < 31.0) {', // sin nada pisado no se lee la textura
-        '\tpisV = (texture2D(uPisada, wPosG.xz / 64.0).rg * 255.0 - 128.0) / 127.0 * (1.0 - smoothstep(27.0, 31.0, dHeroG));',
-        '\tpisV *= step(0.02, length(pisV)) * uFormaMata.w;',
-        '}',
-        'float pisM = min(1.0, length(pisV));',
-        'vientoTotal *= 1.0 - pisM * 0.75;'
-      ].join('\n') : '',
-      'vec2 worldShift = vec2(0.84, 0.54) * (vientoTotal * uSwayAmp * bend);',
-      'worldShift += vec2(-0.54, 0.84) * (rafaga * uSwayAmp * 0.42 * bend);',
-      (esLejana || sinFadeDistancia) ? '' : [
-        'vec2 toG = wPosG.xz - uHeroXZ;',
-        'float pushH = (1.0 - smoothstep(0.22, 1.35, dHeroG)) * uFormaMata.z * bend;',
-        'worldShift += (toG / max(dHeroG, 0.001)) * pushH;'
-      ].join('\n'),
-      // Tumbada: la punta se va hacia el lado (en proporción a lo que mide la mata) y la mata pierde altura
-      uPisada ? [
-        '#ifdef USE_INSTANCING',
-        'float pisAlto = uAltoBase * length(instanceMatrix[1].xyz);',
-        '#else',
-        'float pisAlto = uAltoBase;',
-        '#endif',
-        'transformed.y *= 1.0 - 0.68 * pisM * smoothstep(0.0, 0.35, hFlex);'
-      ].join('\n') : '',
-      // Al inclinarse las briznas describen un arco real bajando ligeramente la punta
-      'transformed.y -= min(uAltoBase * 0.24, length(worldShift) * 0.26 * hFlex);',
-      uPisada ? 'worldShift += pisV * (pisAlto * 0.72 * bend);' : '',
-      '#ifdef USE_INSTANCING',
-      'vec2 c0 = instanceMatrix[0].xz;',
-      'vec2 c2 = instanceMatrix[2].xz;',
-      'float detXZ = c0.x * c2.y - c2.x * c0.y;',
-      'if (abs(detXZ) > 0.0001) {',
-      '\ttransformed.x += (worldShift.x * c2.y - worldShift.y * c2.x) / detXZ;',
-      '\ttransformed.z += (c0.x * worldShift.y - c0.y * worldShift.x) / detXZ;',
-      '}',
-      '#else',
-      'transformed.xz += worldShift;',
-      '#endif'
-    ].filter(Boolean).join('\n');
+    const fadeInStartVal = sinFadeDistancia ? -10.0 : (opts.fadeInStart != null ? opts.fadeInStart : -2.0);
+    const fadeInEndVal = sinFadeDistancia ? -9.0 : (opts.fadeInEnd != null ? opts.fadeInEnd : -1.0);
+    const fadeStartVal = sinFadeDistancia ? 99990.0 : (opts.fadeStart != null ? opts.fadeStart : (esLejana ? 72.0 : 25.5));
+    const fadeEndVal = sinFadeDistancia ? 99999.0 : (opts.fadeEnd != null ? opts.fadeEnd : (esLejana ? 92.0 : 36.0));
 
-    mat.userData = Object.assign(mat.userData || {}, {
-      fadeUniforms: { uFadeInStart, uFadeInEnd, uFadeStart, uFadeEnd }
-    });
-    // La clave sale de lo que de verdad cambia el código (el bloque de viento y el color), no del nombre de la especie
-    const claveBloque = huellaTexto(bloqueDesplazamientoViento) + (esGeo3D ? '-3d' : '-atlas') + (uPisada ? '-pisada' : '');
-    const claveMata = 'pradera-v9-' + (meta.id === 'flores' ? 'flores-' : esCueva ? 'cueva-' : 'hierba-') + claveBloque;
-    mat.customProgramCacheKey = () => claveMata;
-    mat.onBeforeCompile = shader => {
-      shader.uniforms.uTime = uTime;
-      shader.uniforms.uHeroXZ = uHeroXZ;
-      shader.uniforms.uFormaMata = uFormaMata;
-      if (uPisada) { shader.uniforms.uPisada = uPisada; shader.uniforms.uPisadaViva = terrainU.uPisadaViva; }
-      shader.uniforms.uSwayAmp = uSwayAmp;
-      shader.uniforms.uSwayFreq = uSwayFreq;
-      shader.uniforms.uAltoBase = uAltoBase;
-      shader.uniforms.uFadeInStart = uFadeInStart;
-      shader.uniforms.uFadeInEnd = uFadeInEnd;
-      shader.uniforms.uFadeStart = uFadeStart;
-      shader.uniforms.uFadeEnd = uFadeEnd;
-      shader.uniforms.uNubesSombra = uNubesSombra;
-      shader.uniforms.uEstiloZelda = uEstiloZelda;
+    let uFadeInStart = { value: fadeInStartVal };
+    let uFadeInEnd = { value: fadeInEndVal };
+    let uFadeStart = { value: fadeStartVal };
+    let uFadeEnd = { value: fadeEndVal };
 
-      shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', [
-          '#include <common>',
-          'uniform float uTime;',
-          'uniform vec2 uHeroXZ;\nuniform vec4 uFormaMata;' + (uPisada ? '\nuniform sampler2D uPisada;\nuniform float uPisadaViva;' : ''),
-          'uniform float uSwayAmp;',
-          'uniform float uSwayFreq;',
-          'uniform float uAltoBase;',
-          'uniform float uFadeInStart;',
-          'uniform float uFadeInEnd;',
-          'uniform float uFadeStart;',
-          'uniform float uFadeEnd;',
-          'uniform float uNubesSombra;',
-          esGeo3D ? 'attribute vec2 aBlade;\nattribute vec2 aLat;\nattribute vec2 aRaiz;' : 'attribute vec2 aCell;',
-          'varying float vNubeSombra;',
-          'varying float vAlturaNorm;',
-          'varying float vOlaViento;',
-          'float praderaRuido(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453); float b = fract(sin(dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453); float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453); float d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453); return mix(mix(a, b, f.x), mix(c, d, f.x), f.y); }'
-        ].join('\n'))
-        .replace('#include <uv_vertex>', esGeo3D ? '#include <uv_vertex>' : [
-          '#include <uv_vertex>',
-          '#ifdef USE_MAP',
-          '\tvMapUv = aCell * 0.5 + vec2(0.008) + vMapUv * 0.484;',
-          '#endif'
-        ].join('\n'))
-        .replace('#include <begin_vertex>', [
-          '#include <begin_vertex>',
-          bloqueDesplazamientoViento,
-          esGeo3D && !esCueva && meta.id !== 'flores' ? [
-            'vColor.rgb *= mix(0.84, 1.16, azB.x);',
-            'if (azB.z < 0.26 * azM2 * azM2 && vColor.g > vColor.r) vColor.rgb *= vec3(1.75, 1.14, 1.35);' // briznas secas: ninguna en unas matas, muchas en otras
-          ].join('\n') : '',
-          'vAlturaNorm = hFlex;',
-          'vOlaViento = clamp(ola * 0.5 + 0.5, 0.0, 1.0);',
-          'float pN1 = praderaRuido(wPosG.xz * 0.0036 + vec2(uTime * 0.016, uTime * 0.009));',
-          'float pN2 = praderaRuido(wPosG.xz * 0.0085 - vec2(uTime * 0.011, -uTime * 0.007));',
-          'vNubeSombra = smoothstep(0.46, 0.78, pN1 * 0.72 + pN2 * 0.28) * uNubesSombra;'
-        ].join('\n'));
+    if (usaTSL) {
+      const {
+        Fn, If, float, vec2, vec3, mat2, uniform, texture, varying,
+        attribute, referenceAttribute, uv, vertexColor,
+        positionLocal, positionGeometry, modelWorldMatrix, normalViewGeometry,
+        dot, normalize, length, floor, fract, sin, cos,
+        max, min, clamp, mix, smoothstep
+      } = TSL;
 
-      shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', [
-          '#include <common>',
-          'uniform float uEstiloZelda;',
-          'varying float vNubeSombra;',
-          'varying float vAlturaNorm;',
-          'varying float vOlaViento;'
-        ].join('\n'))
-        .replace('#include <color_fragment>', [
-          '#include <color_fragment>',
-          // Gradiente vertical realista: oclusión profunda en contacto con el suelo y puntas claras respondiendo al sol
-          esGeo3D
-            ? 'float aoVert = mix(0.62, 1.18, smoothstep(0.0, 0.64, vAlturaNorm));\ndiffuseColor.rgb *= aoVert;'
-            : 'float aoVert = mix(0.42, 1.14, smoothstep(0.0, 0.60, vAlturaNorm));\ndiffuseColor.rgb *= aoVert;',
-          meta.id === 'flores'
-            ? [
-                // Reducir contraste excesivo de pétalos para que las flores se integren con la pradera
-                'float esPetalo = smoothstep(0.86, 0.99, vAlturaNorm);',
-                'float lumFl = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));',
-                'vec3 colSuave = mix(vec3(lumFl), diffuseColor.rgb, 0.74) * 0.86;',
-                'diffuseColor.rgb = mix(diffuseColor.rgb, min(colSuave, vec3(0.82)), esPetalo * 0.72);',
-                'float brisaBrillo = smoothstep(0.42, 1.0, vAlturaNorm) * (0.34 + 0.66 * vOlaViento) * (1.0 - esPetalo * 0.70);',
-                'diffuseColor.rgb += diffuseColor.rgb * vec3(0.22, 0.22, 0.06) * brisaBrillo;'
-              ].join('\n')
-            : (esCueva
-              ? 'diffuseColor.rgb += diffuseColor.rgb * vec3(0.08, 0.14, 0.05) * smoothstep(0.44, 1.0, vAlturaNorm);'
-              : [
-                  'float puntaSol = smoothstep(0.42, 1.0, vAlturaNorm);',
-                  'float brisaBrillo = puntaSol * (0.45 + 0.55 * vOlaViento);',
-                  'diffuseColor.rgb += diffuseColor.rgb * vec3(0.25, 0.24, 0.07) * brisaBrillo + vec3(0.045, 0.042, 0.014) * puntaSol * puntaSol;'
-                ].join('\n')),
-          'diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.74, 0.80, 0.90), clamp(vNubeSombra, 0.0, 0.85));',
-          'if (uEstiloZelda > 0.01) {',
-          '\tfloat lZ = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));',
-          '\tdiffuseColor.rgb = mix(diffuseColor.rgb, clamp(vec3(lZ) + (diffuseColor.rgb - vec3(lZ)) * 1.24, 0.0, 1.25) * vec3(1.03, 1.05, 0.94), uEstiloZelda * 0.72);',
-          '}'
-        ].join('\n'))
-        .replace('#include <normal_fragment_begin>', [
-          'float faceDirection = gl_FrontFacing ? 1.0 : - 1.0;',
-          'vec3 normal = normalize( vNormal );',
-          'vec3 nonPerturbedNormal = normal;'
-        ].join('\n'));
-    };
+      const uTime = uTimeRef.isNode ? uTimeRef : uniform(uTimeRef.value || 0).onFrameUpdate(() => uTimeRef.value || 0);
+      const uHeroXZ = uHeroRef.isNode ? uHeroRef : uniform(uHeroRef.value ? uHeroRef.value.clone() : new THREE.Vector2()).onFrameUpdate(() => uHeroRef.value);
+      const uNubesSombra = uNubesRef.isNode ? uNubesRef : uniform(uNubesRef.value || 0).onFrameUpdate(() => uNubesRef.value || 0);
+      const uEstiloZelda = uZeldaRef.isNode ? uZeldaRef : uniform(uZeldaRef.value || 0).onFrameUpdate(() => uZeldaRef.value || 0);
+      const uSwayAmp = uniform(swayUniform);
+      const uSwayFreq = uniform(meta.swayFreq);
+      const uAltoBase = uniform(altoUniform);
+      uFadeInStart = uniform(fadeInStartVal);
+      uFadeInEnd = uniform(fadeInEndVal);
+      uFadeStart = uniform(fadeStartVal);
+      uFadeEnd = uniform(fadeEndVal);
+      const uFormaMata = uniform(formaVec);
+
+      let uPisadaTex = null;
+      let uPisadaViva = null;
+      if (uPisadaRef) {
+        const neutro = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
+        neutro.needsUpdate = true;
+        uPisadaTex = texture(uPisadaRef.value || neutro);
+        uPisadaViva = uniform((uPisadaVivaRef && uPisadaVivaRef.value) || 0).onFrameUpdate(() => {
+          uPisadaTex.value = uPisadaRef.value || neutro;
+          return (uPisadaVivaRef && uPisadaVivaRef.value) || 0;
+        });
+      }
+
+      const ruidoPrad = Fn(([p]) => {
+        const i = floor(p);
+        const f = p.sub(i).toVar();
+        f.assign(f.mul(f).mul(float(3.0).sub(f.mul(2.0))));
+        const a = fract(sin(dot(i, vec2(127.1, 311.7))).mul(43758.5453));
+        const b = fract(sin(dot(i.add(vec2(1.0, 0.0)), vec2(127.1, 311.7))).mul(43758.5453));
+        const c = fract(sin(dot(i.add(vec2(0.0, 1.0)), vec2(127.1, 311.7))).mul(43758.5453));
+        const d = fract(sin(dot(i.add(vec2(1.0, 1.0)), vec2(127.1, 311.7))).mul(43758.5453));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      });
+
+      const aBlade = esGeo3D ? attribute('aBlade', 'vec2') : null;
+      const aLat = esGeo3D ? attribute('aLat', 'vec2') : null;
+      const aRaiz = esGeo3D ? attribute('aRaiz', 'vec2') : null;
+      const aCell = esGeo3D ? null : attribute('aCell', 'vec2');
+
+      const mInst = Fn((_, builder) => (
+        (builder.object && builder.object.isInstancedMesh && builder.object.instanceMatrix)
+          ? referenceAttribute('instanceMatrix', 'mat4')
+          : modelWorldMatrix
+      ))();
+      const wPosG = mInst.element(3).xyz;
+      const dHeroG = length(wPosG.xz.sub(uHeroXZ));
+
+      const hFlex = esGeo3D
+        ? clamp(aBlade.x, 0.0, 1.0)
+        : clamp(positionGeometry.y.div(max(0.05, uAltoBase)), 0.0, 1.0);
+      const faseInst = fract(sin(dot(wPosG.xz, vec2(12.9898, 78.233))).mul(43758.5453)).mul(6.2831);
+      const ola = sin(uTime.mul(uSwayFreq).sub(wPosG.x.mul(0.21)).sub(wPosG.z.mul(0.16)));
+      const pN1 = ruidoPrad(wPosG.xz.mul(0.0036).add(vec2(uTime.mul(0.016), uTime.mul(0.009))));
+      const pN2 = ruidoPrad(wPosG.xz.mul(0.0085).sub(vec2(uTime.mul(0.011), uTime.mul(-0.007))));
+      const vNubeSombra = varying(smoothstep(0.46, 0.78, pN1.mul(0.72).add(pN2.mul(0.28))).mul(uNubesSombra), 'vPradNube');
+      const vAlturaNorm = varying(hFlex, 'vPradAlt');
+      const vOlaViento = varying(clamp(ola.mul(0.5).add(0.5), 0.0, 1.0), 'vPradOla');
+      const azM = fract(sin(dot(wPosG.xz, vec2(12.9898, 78.233))).mul(43758.5453));
+      const azM2 = fract(azM.mul(57.31).add(0.17));
+      const azB = esGeo3D
+        ? fract(sin(vec3(aBlade.y.mul(7.13).add(azM.mul(91.7))).add(vec3(0.0, 2.1, 4.7))).mul(vec3(437.585, 284.13, 197.31)))
+        : vec3(0.5);
+      const vAzX = esGeo3D ? varying(azB.x, 'vPradAzX') : float(0.5);
+      const vSeca = esGeo3D ? varying(azB.z.lessThan(float(0.26).mul(azM2).mul(azM2)).select(float(1.0), float(0.0)), 'vPradSeca') : float(0.0);
+
+      mat.positionNode = Fn(() => {
+        const pos = positionLocal.toVar();
+        const edgeF = sinFadeDistancia
+          ? float(1.0).toVar()
+          : smoothstep(uFadeInStart, uFadeInEnd, dHeroG)
+              .mul(float(1.0).sub(smoothstep(
+                uFadeStart, uFadeEnd,
+                esLejana ? dHeroG.add(uFadeEnd.sub(50.0).mul(0.55).mul(fract(sin(dot(wPosG.xz, vec2(41.31, 17.77))).mul(9137.31)))) : dHeroG
+              ))).toVar();
+
+        if (esGeo3D) {
+          const latB = aLat.toVar();
+          if (!esCueva) {
+            const giB = azB.x.sub(0.5).mul(2.4);
+            const coB = cos(giB), siB = sin(giB);
+            const roB = mat2(coB, siB, siB.negate(), coB);
+            const laB = aBlade.y.greaterThan(9.0).select(float(0.70).add(azB.y.mul(0.22)), mix(uFormaMata.x, uFormaMata.y, azB.y));
+            const relXZ = roB.mul(pos.xz.sub(aRaiz)).mul(laB).mul(mix(0.55, 1.5, azM2));
+            pos.x.assign(aRaiz.x.mul(mix(0.68, 1.42, azM)).add(relXZ.x));
+            pos.z.assign(aRaiz.y.mul(mix(0.68, 1.42, azM)).add(relXZ.y));
+            pos.y.mulAssign(laB.mul(mix(1.10, 0.86, azM2)));
+            latB.assign(roB.mul(latB));
+          }
+          const ens = float(esLejana ? 0.5 : 1.5).mul(smoothstep(5.0, esLejana ? 110.0 : 42.0, dHeroG));
+          pos.x.addAssign(latB.x.mul(ens));
+          pos.z.addAssign(latB.y.mul(ens));
+          if (!esCueva && !esLejana) {
+            If(aBlade.y.greaterThan(9.0).and(azM.lessThan(0.66)), () => {
+              pos.assign(vec3(0.0));
+              edgeF.assign(0.0);
+            });
+          }
+        }
+        pos.y.mulAssign(edgeF);
+        const xzSc = float(0.48).add(edgeF.mul(0.52));
+        pos.x.mulAssign(xzSc);
+        pos.z.mulAssign(xzSc);
+
+        const faseBrizna = esGeo3D ? aBlade.y : float(0.0);
+        const bend = hFlex.mul(hFlex).mul(edgeF);
+        const rafaga = cos(uTime.mul(uSwayFreq.mul(1.52)).add(wPosG.x.mul(0.54)).sub(wPosG.z.mul(0.43)).add(faseInst.mul(0.25)).add(faseBrizna.mul(0.18))).mul(0.36);
+        const trino = sin(uTime.mul(uSwayFreq.mul(2.85)).add(faseInst).add(faseBrizna)).mul(0.18);
+        const vientoTotal = ola.add(rafaga).add(trino).toVar();
+
+        const pisV = vec2(0.0).toVar();
+        const pisM = float(0.0).toVar();
+        if (uPisadaTex) {
+          If(uPisadaViva.greaterThan(0.5).and(dHeroG.lessThan(31.0)), () => {
+            const pRaw = uPisadaTex.sample(wPosG.xz.div(64.0)).rg.mul(255.0).sub(128.0).div(127.0)
+              .mul(float(1.0).sub(smoothstep(27.0, 31.0, dHeroG)));
+            const lP = length(pRaw);
+            pisV.assign(pRaw.mul(lP.greaterThanEqual(0.02).select(uFormaMata.w, float(0.0))));
+            pisM.assign(min(1.0, lP));
+            vientoTotal.mulAssign(float(1.0).sub(pisM.mul(0.75)));
+          });
+        }
+
+        const worldShift = vec2(0.84, 0.54).mul(vientoTotal.mul(uSwayAmp).mul(bend))
+          .add(vec2(-0.54, 0.84).mul(rafaga.mul(uSwayAmp).mul(0.42).mul(bend))).toVar();
+        if (!esLejana && !sinFadeDistancia) {
+          const toG = wPosG.xz.sub(uHeroXZ);
+          const pushH = float(1.0).sub(smoothstep(0.22, 1.35, dHeroG)).mul(uFormaMata.z).mul(bend);
+          worldShift.addAssign(toG.div(max(dHeroG, 0.001)).mul(pushH));
+        }
+        if (uPisadaTex) {
+          const pisAlto = uAltoBase.mul(length(mInst.element(1).xyz));
+          pos.y.mulAssign(float(1.0).sub(pisM.mul(0.68).mul(smoothstep(0.0, 0.35, hFlex))));
+          worldShift.addAssign(pisV.mul(pisAlto.mul(0.72).mul(bend)));
+        }
+        pos.y.subAssign(min(uAltoBase.mul(0.24), length(worldShift).mul(0.26).mul(hFlex)));
+
+        const c0 = mInst.element(0).xz;
+        const c2 = mInst.element(2).xz;
+        const detXZ = c0.x.mul(c2.y).sub(c2.x.mul(c0.y));
+        If(detXZ.abs().greaterThan(0.0001), () => {
+          pos.x.addAssign(worldShift.x.mul(c2.y).sub(worldShift.y.mul(c2.x)).div(detXZ));
+          pos.z.addAssign(c0.x.mul(worldShift.y).sub(c0.y.mul(worldShift.x)).div(detXZ));
+        });
+        return pos;
+      })();
+
+      const vUvAtlas = esGeo3D ? null : varying(aCell.mul(0.5).add(vec2(0.008)).add(uv().mul(0.484)), 'vPradUv');
+      const tAtlas = esGeo3D ? null : texture(tex);
+      if (tAtlas) {
+        mat.opacityNode = tAtlas.sample(vUvAtlas).a;
+      }
+      mat.colorNode = Fn(() => {
+        const col = esGeo3D ? vertexColor().rgb.toVar() : tAtlas.sample(vUvAtlas).rgb.toVar();
+        if (esGeo3D && !esCueva && meta.id !== 'flores') {
+          col.mulAssign(mix(0.84, 1.16, vAzX));
+          If(vSeca.greaterThan(0.5).and(col.g.greaterThan(col.r)), () => {
+            col.mulAssign(vec3(1.75, 1.14, 1.35));
+          });
+        }
+        const aoVert = esGeo3D
+          ? mix(0.62, 1.18, smoothstep(0.0, 0.64, vAlturaNorm))
+          : mix(0.42, 1.14, smoothstep(0.0, 0.60, vAlturaNorm));
+        col.mulAssign(aoVert);
+        if (meta.id === 'flores') {
+          const esPetalo = smoothstep(0.86, 0.99, vAlturaNorm);
+          const lumFl = dot(col, vec3(0.299, 0.587, 0.114));
+          const colSuave = mix(vec3(lumFl), col, 0.74).mul(0.86);
+          col.assign(mix(col, min(colSuave, vec3(0.82)), esPetalo.mul(0.72)));
+          const brisaBrillo = smoothstep(0.42, 1.0, vAlturaNorm).mul(float(0.34).add(vOlaViento.mul(0.66))).mul(float(1.0).sub(esPetalo.mul(0.70)));
+          col.addAssign(col.mul(vec3(0.22, 0.22, 0.06)).mul(brisaBrillo));
+        } else if (esCueva) {
+          col.addAssign(col.mul(vec3(0.08, 0.14, 0.05)).mul(smoothstep(0.44, 1.0, vAlturaNorm)));
+        } else {
+          const puntaSol = smoothstep(0.42, 1.0, vAlturaNorm);
+          const brisaBrillo = puntaSol.mul(float(0.45).add(vOlaViento.mul(0.55)));
+          col.addAssign(col.mul(vec3(0.25, 0.24, 0.07)).mul(brisaBrillo).add(vec3(0.045, 0.042, 0.014).mul(puntaSol).mul(puntaSol)));
+        }
+        col.assign(mix(col, col.mul(vec3(0.74, 0.80, 0.90)), clamp(vNubeSombra, 0.0, 0.85)));
+        If(uEstiloZelda.greaterThan(0.01), () => {
+          const lZ = dot(col, vec3(0.299, 0.587, 0.114));
+          const zCol = clamp(vec3(lZ).add(col.sub(vec3(lZ)).mul(1.24)), 0.0, 1.25).mul(vec3(1.03, 1.05, 0.94));
+          col.assign(mix(col, zCol, uEstiloZelda.mul(0.72)));
+        });
+        return col;
+      })();
+      mat.normalNode = normalize(normalViewGeometry);
+      mat.userData = Object.assign(mat.userData || {}, {
+        tslTipo: 'pradera-atlas',
+        fadeUniforms: { uFadeInStart, uFadeInEnd, uFadeStart, uFadeEnd }
+      });
+    } else {
+      mat.userData = Object.assign(mat.userData || {}, {
+        fadeUniforms: { uFadeInStart, uFadeInEnd, uFadeStart, uFadeEnd }
+      });
+    }
 
     const mesh = new THREE.InstancedMesh(geo, mat, maxInstancias);
-    // Material de profundidad animado para proyectar sombras reales de las briznas 3D y matas
-    if (!esLejana && typeof THREE.MeshDepthMaterial === 'function') {
-      const depthMat = esGeo3D
-        ? new THREE.MeshDepthMaterial({
-            depthPacking: THREE.RGBADepthPacking,
-            side: THREE.DoubleSide
-          })
-        : new THREE.MeshDepthMaterial({
-            depthPacking: THREE.RGBADepthPacking,
-            map: tex,
-            alphaTest: Math.max(0.24, alphaTest - 0.04),
-            side: THREE.DoubleSide
-          });
-      depthMat.customProgramCacheKey = () => 'pradera-sombra-v6-' + claveBloque;
-      depthMat.onBeforeCompile = shader => {
-        shader.uniforms.uTime = uTime;
-        shader.uniforms.uHeroXZ = uHeroXZ;
-        shader.uniforms.uFormaMata = uFormaMata;
-        if (uPisada) { shader.uniforms.uPisada = uPisada; shader.uniforms.uPisadaViva = terrainU.uPisadaViva; }
-        shader.uniforms.uSwayAmp = uSwayAmp;
-        shader.uniforms.uSwayFreq = uSwayFreq;
-        shader.uniforms.uAltoBase = uAltoBase;
-        shader.uniforms.uFadeInStart = uFadeInStart;
-        shader.uniforms.uFadeInEnd = uFadeInEnd;
-        shader.uniforms.uFadeStart = uFadeStartSombra;
-        shader.uniforms.uFadeEnd = uFadeEndSombra;
-
-        shader.vertexShader = shader.vertexShader
-          .replace('#include <common>', [
-            '#include <common>',
-            'uniform float uTime;',
-            'uniform vec2 uHeroXZ;\nuniform vec4 uFormaMata;' + (uPisada ? '\nuniform sampler2D uPisada;\nuniform float uPisadaViva;' : ''),
-            'uniform float uSwayAmp;',
-            'uniform float uSwayFreq;',
-            'uniform float uAltoBase;',
-            'uniform float uFadeInStart;',
-            'uniform float uFadeInEnd;',
-            'uniform float uFadeStart;',
-            'uniform float uFadeEnd;',
-            esGeo3D ? 'attribute vec2 aBlade;\nattribute vec2 aLat;\nattribute vec2 aRaiz;' : 'attribute vec2 aCell;'
-          ].join('\n'))
-          .replace('#include <uv_vertex>', esGeo3D ? '#include <uv_vertex>' : [
-            '#include <uv_vertex>',
-            '#ifdef USE_MAP',
-            '\tvMapUv = aCell * 0.5 + vec2(0.008) + vMapUv * 0.484;',
-            '#endif'
-          ].join('\n'))
-          .replace('#include <begin_vertex>', [
-            '#include <begin_vertex>',
-            bloqueDesplazamientoViento
-          ].join('\n'));
-      };
-      mesh.customDepthMaterial = depthMat;
-    }
 
     // Pre-inicializar instanceColor evita recompilar shaders al usar setColorAt más tarde
     if (typeof mesh.setColorAt === 'function' && typeof THREE.Color === 'function') {

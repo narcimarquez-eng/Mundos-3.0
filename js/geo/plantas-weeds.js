@@ -1,12 +1,18 @@
 // Plantíos con WeedsJS (solo la parte `weedsjs/geometry`, copiada en js/vendor/weedsjs; MIT, maxliebscher).
 // Genera huertos, praderas de flores, arriates, helechales, humedales… como áreas del editor (tipo 'plantio').
-// Funciona con el WebGLRenderer clásico: geometría de WeedsJS + MeshStandardMaterial con vertex colors,
+// Funciona con WebGPURenderer + TSL: geometría de WeedsJS + MeshStandardNodeMaterial con vertex colors,
 // instanciada por especie/variante, con LOD por área (detalle medio cerca, lejano después, oculto muy lejos)
 // y un vaivén de viento barato en el vertex shader. No toca colisionadores: las plantas se atraviesan.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, float, vec2, vec3, uniform, varying, vertexColor,
+  positionLocal, positionGeometry,
+  dot, sin, cos, fract, max, min, mix, smoothstep, length
+} from 'three/tsl';
+import { origenInstanciaTSL } from '../tsl-ayuda.js';
 import { plantCatalog, createPlantGeometry } from '../vendor/weedsjs/geometry.js';
 import { E, clamp, crearRnd } from './comun.js';
-import { HUELLAS, GLSL_HUELLAS, GLSL_HUELLAS_DECL } from '../hierba-pisada.js';
+import { HUELLAS, huellasTSL, centroHuellasTSL } from '../hierba-pisada.js';
 
 // Estilos de plantío. especies: [clave del catálogo de WeedsJS, peso]. densidad: plantas por m² (con densidad = 1).
 // madurez: la de plena temporada en WeedsJS (≈0.5 flor abierta, ≈0.8 fruto maduro, 1 semilla/seco).
@@ -75,38 +81,44 @@ export function materialPlanta(rugosidad, viento, tiempo, sombraLejana, especie,
   const k = `${rugosidad.toFixed(2)}|${viento.toFixed(2)}|${sombraLejana ? 1 : 0}|${flex.toFixed(1)}|${radio}`;
   let m = _mats.get(k);
   if (m && m.userData.tiempo === tiempo) return m;
-  m = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: rugosidad, metalness: 0 });
+  m = new THREE.MeshStandardNodeMaterial({ vertexColors: !radio, side: THREE.DoubleSide, roughness: rugosidad, metalness: 0 });
   m.userData.tiempo = tiempo;
-  {
-    m.onBeforeCompile = (sh) => {
-      sh.uniforms.uHuellas = HUELLAS.tex; sh.uniforms.uHuellasViva = HUELLAS.viva; sh.uniforms.uHuellasCentro = HUELLAS.centro;
-      sh.uniforms.uFlexPl = { value: flex }; sh.uniforms.uRadioPl = { value: radio };
-      sh.uniforms.uTiempoPl = tiempo;
-      sh.uniforms.uVientoPl = { value: viento };
-      sh.vertexShader = GLSL_HUELLAS_DECL + 'uniform float uTiempoPl;\nuniform float uVientoPl;\nuniform float uRadioPl;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
-        {
-          float hPl = max(transformed.y, 0.0);
-          vec2 basePl = vec2(0.0);
-          #ifdef USE_INSTANCING
-            basePl = instanceMatrix[3].xz;
-          #endif
-          float fasePl = uTiempoPl * 1.7 + basePl.x * 0.37 + basePl.y * 0.29;
-          float rachaPl = 0.65 + 0.35 * sin(uTiempoPl * 0.43 + basePl.x * 0.05 + basePl.y * 0.04);
-          float kPl = uVientoPl * rachaPl * hPl * hPl * 0.085;
-          transformed.x += sin(fasePl) * kPl;
-          transformed.z += cos(fasePl * 0.83 + 1.3) * kPl * 0.6;
-          transformed.y -= kPl * kPl * 0.5;
-        }${GLSL_HUELLAS}
-        ${radio ? `{ // cada una desaparece a una distancia algo distinta, encogiéndose
-          vec2 raizPl = instanceMatrix[3].xz;
-          float lejPl = length(raizPl - uHuellasCentro) + 6.0 * fract(sin(dot(raizPl, vec2(41.31, 17.77))) * 9137.31);
-          transformed *= 1.0 - smoothstep(uRadioPl - 5.0, uRadioPl, lejPl);
-          // El verde de las hojas, a juego con la hierba (COLOR_BRIZNA): más cálido; las flores no cambian. Cada mata, su tono
-          float hojaPl = smoothstep(0.0, 0.25, (vColor.g - max(vColor.r, vColor.b)) / max(vColor.g, 0.001));
-          vColor.rgb = mix(vColor.rgb, vColor.g * vec3(0.52, 0.84, 0.20), hojaPl * 0.88) * mix(0.82, 1.14, fract(lejPl * 7.7));
-        }` : ''}`);
-    };
-    m.customProgramCacheKey = () => 'plantio-weeds-viento-2' + (radio ? '-radio' : '');
+  m.userData.tslTipo = 'plantio-weeds';
+  const uTiempoPl = tiempo && tiempo.isNode ? tiempo : uniform((tiempo && tiempo.value) || 0).onFrameUpdate(() => (tiempo && tiempo.value) || 0);
+  const uVientoPl = uniform(viento);
+  const uFlexPl = uniform(flex);
+  const uRadioPl = uniform(radio);
+  const uCentro = centroHuellasTSL();
+
+  const lejPlNode = Fn(() => {
+    const raizPl = origenInstanciaTSL().xz;
+    return length(raizPl.sub(uCentro)).add(fract(sin(dot(raizPl, vec2(41.31, 17.77))).mul(9137.31)).mul(6.0));
+  })();
+  const vLejPl = radio ? varying(lejPlNode, 'vPlLej') : float(0.0);
+
+  const posConViento = Fn(() => {
+    const basePl = origenInstanciaTSL().xz;
+    const hPl = max(positionGeometry.y, 0.0);
+    const fasePl = uTiempoPl.mul(1.7).add(basePl.x.mul(0.37)).add(basePl.y.mul(0.29));
+    const rachaPl = float(0.65).add(sin(uTiempoPl.mul(0.43).add(basePl.x.mul(0.05)).add(basePl.y.mul(0.04))).mul(0.35));
+    const kPl = uVientoPl.mul(rachaPl).mul(hPl).mul(hPl).mul(0.085);
+    const dx = sin(fasePl).mul(kPl);
+    const dz = cos(fasePl.mul(0.83).add(1.3)).mul(kPl).mul(0.6);
+    const dy = kPl.mul(kPl).mul(-0.5);
+    return positionLocal.add(vec3(dx, dy, dz));
+  })();
+
+  const posPisada = huellasTSL(posConViento, uFlexPl);
+  if (radio) {
+    m.positionNode = posPisada.mul(float(1.0).sub(smoothstep(uRadioPl.sub(5.0), uRadioPl, lejPlNode)));
+    m.colorNode = Fn(() => {
+      const vc = vertexColor().rgb;
+      const hojaPl = smoothstep(0.0, 0.25, vc.g.sub(max(vc.r, vc.b)).div(max(vc.g, 0.001)));
+      return mix(vc, vec3(0.52, 0.84, 0.20).mul(vc.g), hojaPl.mul(0.88))
+        .mul(mix(0.82, 1.14, fract(vLejPl.mul(7.7))));
+    })();
+  } else {
+    m.positionNode = posPisada;
   }
   _mats.set(k, m);
   return m;

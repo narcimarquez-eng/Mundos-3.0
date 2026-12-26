@@ -1,5 +1,5 @@
 // Visor de escenarios: muestra el escenario sin personaje ni misiones. Cámaras de órbita, vuelo, paseo y recorrido.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
   Escena3D, PERFILES_RENDIMIENTO, BIOMAS_PBR,
@@ -8,6 +8,7 @@ import {
 } from './escena-3d.js';
 import { ModoPrueba } from './modo-prueba.js';
 import { crearMundoAPI } from './api.js';
+import { crearRendererWebGPU } from './motor-webgpu.js';
 
 const E = window.Escenario, A = window.Almacen;
 const $ = id => document.getElementById(id);
@@ -19,10 +20,10 @@ try { Object.assign(prefs, JSON.parse(localStorage.getItem('escenarios.visor') |
 const guardarPrefs = () => { try { localStorage.setItem('escenarios.visor', JSON.stringify(prefs)); } catch (e) { /* nada */ } };
 
 // ---------------------------------------------------------------------------
-// Three.js
+// Three.js WebGPU
 // ---------------------------------------------------------------------------
 const lienzo = $('lienzo');
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+const renderer = await crearRendererWebGPU({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, prefs.calidad === 'alta' ? 2 : 1.5));
 renderer.shadowMap.enabled = prefs.calidad !== 'baja'; renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;

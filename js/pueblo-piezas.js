@@ -487,29 +487,48 @@ function banderines(s, a, b, y1, y2, rnd) { // cuerda con triángulos de colores
 function humo(THREE, bocas) {
   const N = 9, n = bocas.length * N, p = new Float32Array(n * 3), f = new Float32Array(n * 2);
   bocas.forEach((b, i) => { for (let k = 0; k < N; k++) { const j = i * N + k; p.set([b.x, b.y, b.z], j * 3); f[j * 2] = k / N + (i * 0.137) % 1; f[j * 2 + 1] = b.fuerza || 1; } });
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(p, 3)); g.setAttribute('aFase', new THREE.BufferAttribute(f, 2));
-  const m = new THREE.ShaderMaterial({
-    uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uT: { value: 0 }, uLuz: { value: 1 } }]), fog: true, transparent: true, depthWrite: false,
-    vertexShader: `attribute vec2 aFase; uniform float uT; varying float vA; varying float vG;
-      #include <fog_pars_vertex>
-      void main(){ float t = fract(aFase.x + uT * 0.07); vec3 q = position; float s = aFase.x * 41.0;
-        q.y += t * 6.5; q.x += t * t * 2.6 + sin(t * 7.0 + s) * 0.3 * t; q.z += t * t * 0.9 + cos(t * 6.0 + s) * 0.3 * t;
-        vec4 mvPosition = modelViewMatrix * vec4(q, 1.0); gl_Position = projectionMatrix * mvPosition;
-        gl_PointSize = min(220.0, (0.5 + t * 2.1) * projectionMatrix[1][1] * 420.0 / max(0.5, -mvPosition.z));
-        vA = smoothstep(0.0, 0.12, t) * (1.0 - t) * (1.0 - t) * 0.34 * aFase.y; vG = s;
-        #include <fog_vertex>
-      }`,
-    fragmentShader: `uniform float uLuz; varying float vA; varying float vG;
-      #include <common>
-      #include <fog_pars_fragment>
-      void main(){ vec2 c = gl_PointCoord * 2.0 - 1.0; float r = length(c) + 0.13 * sin(atan(c.y, c.x) * 3.0 + vG); float a = vA * smoothstep(1.0, 0.1, r); if (a < 0.004) discard;
-        gl_FragColor = vec4(vec3(0.62, 0.63, 0.66) * uLuz, a);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-        #include <fog_fragment>
-      }`
+  const g = new THREE.InstancedBufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute([-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0], 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+  g.setIndex([0, 1, 2, 0, 2, 3]);
+  g.instanceCount = n;
+  g.setAttribute('aPos', new THREE.InstancedBufferAttribute(p, 3));
+  g.setAttribute('aFase', new THREE.InstancedBufferAttribute(f, 2));
+
+  const TSL = THREE.TSL;
+  const uT = TSL.uniform(0);
+  const uLuz = TSL.uniform(1);
+  const aPos = TSL.attribute('aPos', 'vec3');
+  const aFase = TSL.attribute('aFase', 'vec2');
+  const t = TSL.fract(aFase.x.add(uT.mul(0.07)));
+  const s = aFase.x.mul(41.0);
+  const pos = aPos.add(TSL.vec3(
+    t.mul(t).mul(2.6).add(TSL.sin(t.mul(7.0).add(s)).mul(0.3).mul(t)),
+    t.mul(6.5),
+    t.mul(t).mul(0.9).add(TSL.cos(t.mul(6.0).add(s)).mul(0.3).mul(t))
+  ));
+  const vA = TSL.varying(TSL.smoothstep(0.0, 0.12, t).mul(TSL.float(1.0).sub(t)).mul(TSL.float(1.0).sub(t)).mul(0.34).mul(aFase.y), 'vHumoA');
+  const vG = TSL.varying(s, 'vHumoG');
+
+  const m = new THREE.SpriteNodeMaterial({
+    fog: true, transparent: true, depthWrite: false, sizeAttenuation: true
   });
-  const o = new THREE.Points(g, m); o.frustumCulled = false; o.renderOrder = 3; o.name = 'villa-humo'; o.userData.sinRecorte = true;
+  m.positionNode = pos;
+  m.scaleNode = TSL.float(0.5).add(t.mul(2.1));
+  m.colorNode = TSL.vec3(0.62, 0.63, 0.66).mul(uLuz);
+  m.opacityNode = TSL.Fn(() => {
+    const c = TSL.uv().mul(2.0).sub(1.0);
+    const r = TSL.length(c).add(TSL.sin(TSL.atan(c.y, c.x).mul(3.0).add(vG)).mul(0.13));
+    const a = vA.mul(TSL.smoothstep(1.0, 0.1, r));
+    TSL.If(a.lessThan(0.004), () => { TSL.Discard(); });
+    return a;
+  })();
+  m.uniforms = { uT, uLuz };
+  m.userData.tslTipo = 'villa-humo';
+  const o = new THREE.Sprite(m);
+  o.geometry = g;
+  o.count = n;
+  o.frustumCulled = false; o.renderOrder = 3; o.name = 'villa-humo'; o.userData.sinRecorte = true;
   return o;
 }
 

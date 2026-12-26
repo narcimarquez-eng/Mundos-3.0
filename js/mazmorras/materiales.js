@@ -1,6 +1,13 @@
-// Materiales de la mazmorra. La luz ya viene calculada (js/mazmorras/luz.js) en una textura o en cada vértice, con la
+// Materiales de la mazmorra (WebGPU / TSL). La luz ya viene calculada (js/mazmorras/luz.js) en una textura o en cada vértice, con la
 // dirección de la que llega para que el relieve de la piedra responda. Solo el farol del jugador se calcula al dibujar.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, float, vec2, vec3, vec4, uniform, texture, varying, attribute, uv,
+  positionLocal, positionWorld, normalWorldGeometry, positionView,
+  cameraPosition, cameraProjectionMatrix, modelViewMatrix, modelWorldMatrix,
+  dFdx, dFdy, abs, dot, cross, normalize, reflect, refract, length, sqrt, pow,
+  exp, sin, floor, fract, sign, step, max, min, clamp, mix, smoothstep, select
+} from 'three/tsl';
 import { ESCALA_LUZ } from './luz.js';
 import { relievesTesoro } from './tesoro.js';
 
@@ -12,247 +19,516 @@ function foto(carpeta, cual, color) {
   t.userData.lista = lista; cache.set(k, t); return t;
 }
 
-const VERT = /* glsl */`
-attribute vec2 uvLuz;
-#ifdef MUEBLES
-attribute float aMat; varying float vMat;
-#endif
-#ifdef LUZ_VERTICE
-attribute vec3 aLuz; attribute vec3 aDir; attribute vec4 aTinte;
-varying vec3 vLuz; varying vec3 vDir; varying vec4 vTinte;
-#endif
-varying vec2 vUv; varying vec2 vUvLuz; varying vec3 vP; varying vec3 vN; varying float vZ;
-uniform float uMetros; uniform vec3 uOrigen;
-void main() {
-  vUv = uv / uMetros; vUvLuz = uvLuz;
-  #ifdef MUEBLES
-  vMat = aMat;
-  #endif
-  #ifdef LUZ_VERTICE
-  vLuz = aLuz; vDir = aDir; vTinte = aTinte;
-  #endif
-  vec4 p = modelMatrix * vec4(position, 1.0); vN = mat3(modelMatrix) * normal;
-  vP = p.xyz - uOrigen;
-  vec4 v = viewMatrix * p; vZ = -v.z;
-  gl_Position = projectionMatrix * v;
-}`;
-const FRAG = /* glsl */`
-precision highp float;
-uniform sampler2D uFoto, uRelieve, uLuz, uDir;
-uniform vec3 uTinte, uNiebla, uOjo, uFarolPos, uFarolColor;
-uniform float uGris, uDensidad, uTiempo, uBrillo, uFarolAlcance;
-varying vec2 vUv; varying vec2 vUvLuz; varying vec3 vP; varying vec3 vN; varying float vZ;
-#ifdef LUZ_VERTICE
-varying vec3 vLuz; varying vec3 vDir; varying vec4 vTinte;
-#endif
-#ifdef MUEBLES
-varying float vMat; uniform sampler2D uMadera, uMetal, uMaderaN, uMetalN;
-#endif
-#include <common>
-#include <dithering_pars_fragment>
-void main() {
-  vec3 G = normalize(vN), N = G, base = vec3(1.0); float brillo = uBrillo;
-  #ifdef FOTO
-    vec3 c = texture2D(uFoto, vUv).rgb; float g = dot(c, vec3(0.3, 0.59, 0.11));
-    float mancha = texture2D(uFoto, vUv * 0.13 + 0.37).g; // rompe la repetición
-    base = mix(c, vec3(g), uGris) * uTinte * (0.7 + 0.75 * mancha);
-    #ifdef RELIEVE
-    vec3 r = texture2D(uRelieve, vUv).xyz * 2.0 - 1.0;
-    vec3 T = abs(G.y) > 0.7 ? vec3(1.0, 0.0, 0.0) : normalize(vec3(G.z, 0.0, -G.x)), B = cross(G, T);
-    N = normalize(G * r.z + (T * r.x + B * r.y) * 1.25);
-    #endif
-    brillo += g * 0.35;
-  #endif
-  #ifdef MUEBLES
-    // madera y metal: la foto da las vetas y el desgaste; el color de cada pieza la tiñe. Las dos se leen siempre (las
-    // derivadas dentro de un «if» no valen), pero los muebles ocupan poca pantalla
-    float girada = step(9.5, vMat), mt = vMat - girada * 10.0, esMad = step(abs(mt - 1.0), 0.4), esMet = step(abs(mt - 2.0), 0.4), esHueso = step(abs(mt - 4.0), 0.4);
-    vec3 cm = texture2D(uMadera, vUv * 1.15).rgb, ch = texture2D(uMetal, vUv * 1.6).rgb; const vec3 GR = vec3(0.3, 0.59, 0.11);
-    float gm = dot(cm, GR) / 0.049, gh = dot(ch, GR) / 0.065;
-    base = mix(base, vec3(0.22 + 0.8 * gm) * mix(vec3(1.0), cm / (dot(cm, GR) + 0.004) * vec3(0.44, 1.0, 1.5), 0.25), esMad);
-    base = mix(base, vec3(0.35 + 0.65 * gh) * mix(vec3(1.0), ch / (dot(ch, GR) + 0.004) * vec3(0.7, 1.0, 1.4), 0.4), esMet);
-    base *= mix(1.0, 0.45 + 0.6 * dot(texture2D(uMetal, vUv * 0.55).rgb, GR) / 0.065, step(abs(mt - 3.0), 0.4)); // tela gastada
-    // hueso: marfil tostado con manchas de tierra; los huecos (cuencas, entre costillas) se quedan pardos y oscuros
-    float mugre = dot(texture2D(uMetal, vUv * 0.7).rgb, GR) / 0.065, hueco = vTinte.a * vTinte.a * (3.0 - 2.0 * vTinte.a);
-    base = mix(base, mix(vec3(0.17, 0.12, 0.085), vec3(1.0), hueco) * mix(vec3(0.62, 0.52, 0.42), vec3(1.08), smoothstep(0.35, 1.25, mugre + hueco * 0.35)) * (0.9 + 0.12 * gh), esHueso);
-    #ifdef RELIEVE
-    vec3 rm = texture2D(uMaderaN, vUv * 1.15).xyz * 2.0 - 1.0, rh = texture2D(uMetalN, vUv * 1.6).xyz * 2.0 - 1.0;
-    vec3 r = mix(mix(vec3(0.0, 0.0, 1.0), rm, esMad), rh, esMet); r.xy = mix(r.xy, r.yx, girada);
-    vec3 T = abs(G.y) > 0.7 ? vec3(1.0, 0.0, 0.0) : normalize(vec3(G.z, 0.0, -G.x)), B = cross(G, T);
-    N = normalize(G * r.z + (T * r.x + B * r.y) * 1.3);
-    #endif
-  #endif
-  vec3 V = normalize(uOjo - vP), luz, D;
-  #ifdef LUZ_VERTICE
-    luz = vLuz; D = vDir; base *= vTinte.rgb;
-    #ifdef MUEBLES
-    brillo = max(brillo, mix(vTinte.a, 0.16 * vTinte.a, esHueso)); luz *= mix(1.0, 0.45 + 0.55 * hueco, esHueso);
-    #else
-    brillo = max(brillo, vTinte.a);
-    #endif
-  #else
-    vec3 l = texture2D(uLuz, vUvLuz).rgb; luz = l * l * ${ESCALA_LUZ.toFixed(1)}; D = texture2D(uDir, vUvLuz).rgb * 2.0 - 1.0;
-  #endif
-  // las llamas tiemblan: cada zona a su ritmo
-  float t = uTiempo * 7.0 + dot(floor(vP.xz / 9.0), vec2(2.7, 4.1));
-  luz *= 1.0 + 0.045 * (sin(t) + sin(t * 1.73 + 1.3) * 0.7);
-  float junta = length(D); vec3 L = D / max(junta, 0.001);
-  float cerca = max(dot(G, L), 0.0), rel = max(dot(N, L), 0.0);
-  vec3 dif = luz * mix(1.0, min((rel + 0.18) / (cerca + 0.18), 2.4), min(junta * 1.15, 1.0));
-  vec3 H = normalize(L + V); float esp = pow(max(dot(N, H), 0.0), 28.0) * junta;
-  vec3 col = base * dif + luz * esp * brillo * mix(vec3(0.28), base, step(0.8, brillo));
-  // farol del jugador
-  vec3 F = uFarolPos - vP; float df = length(F); F /= df;
-  float af = max(0.0, 1.0 - pow(df / uFarolAlcance, 4.0)); af = af * af / (1.0 + df * df * 0.18);
-  col += uFarolColor * af * (base * max(dot(N, F), 0.0) + pow(max(dot(N, normalize(F + V)), 0.0), 24.0) * brillo * 0.25);
-  #ifdef LUZ_VERTICE
-    if (vTinte.a > 1.5) col = vTinte.rgb * vTinte.a * (0.85 + 0.15 * sin(t * 1.4)); // brasas y llamas
-  #endif
-  float n = exp(-uDensidad * uDensidad * vZ * vZ);
-  gl_FragColor = vec4(mix(uNiebla, col, n), 1.0);
-  #include <tonemapping_fragment>
-  #include <colorspace_fragment>
-  #include <dithering_fragment>
-}`;
+const DUMMY_TEX = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+DUMMY_TEX.needsUpdate = true;
 
-// Metal de los tesoros. La luz horneada dice cuánta llega y desde dónde; el reflejo se inventa con ella: un foco fuerte hacia
-// las llamas, la sala en penumbra alrededor y zonas claras y oscuras que cambian con cada inclinación, como en el metal pulido.
-const FRAG_ORO = /* glsl */`
-precision highp float; uniform sampler2D uCuno, uLecho; uniform vec3 uNiebla, uOjo, uFarolPos, uFarolColor; uniform float uDensidad, uTiempo, uFarolAlcance;
-varying vec2 vUv; varying vec3 vP, vN, vLuz, vDir; varying vec4 vTinte; varying float vZ, vMat;
-#include <common>
-#include <dithering_pars_fragment>
-float h3(vec3 p) { return fract(sin(dot(p, vec3(41.3, 289.1, 73.7))) * 43758.5); }
-float r3(vec3 p) { vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(mix(h3(i), h3(i + vec3(1, 0, 0)), f.x), mix(h3(i + vec3(0, 1, 0)), h3(i + vec3(1, 1, 0)), f.x), f.y), mix(mix(h3(i + vec3(0, 0, 1)), h3(i + vec3(1, 0, 1)), f.x), mix(h3(i + vec3(0, 1, 1)), h3(i + vec3(1, 1, 1)), f.x), f.y), f.z); }
-void main() {
-  vec3 G = normalize(vN), N = G, F0 = vTinte.rgb; float sombra = vTinte.a, lecho = step(abs(vMat - 1.0), 0.4), joya = step(abs(vMat - 3.0), 0.4), cuno = step(abs(vMat - 4.0), 0.4);
-  vec4 a = texture2D(uLecho, vUv), b = texture2D(uCuno, vUv), t = mix(vec4(0.5, 0.5, 1.0, 1.0), mix(b, a, lecho), max(lecho, cuno));
-  // ejes del dibujo sobre la pieza, sacados de cómo cambia en pantalla
-  vec3 px = dFdx(vP), py = dFdy(vP); vec2 ux = dFdx(vUv), uy = dFdy(vUv); vec3 T = px * uy.y - py * ux.y, B = py * ux.x - px * uy.x; float s = ux.x * uy.y - ux.y * uy.x, m = max(dot(T, T), dot(B, B)), lejos = smoothstep(9.0, 2.0, vZ);
-  vec2 r = (t.xy * 2.0 - 1.0) * (0.35 + 0.65 * lejos); if (m > 1e-16) { float k = sign(s) / sqrt(m); T *= k; B *= k; N = normalize(G * sqrt(max(0.06, 1.0 - dot(r, r))) + (T - G * dot(T, G)) * r.x + (B - G * dot(B, G)) * r.y); }
-  sombra *= t.b; F0 *= mix(1.0, 0.72 + 0.36 * t.a, lecho);
-  vec3 V = normalize(uOjo - vP), R = reflect(-V, N); float j = length(vDir); vec3 L = vDir / max(j, 0.001); float q = max(dot(R, L), 0.0), nv = max(dot(N, V), 0.0);
-  float te = uTiempo * 7.0 + dot(floor(vP.xz / 9.0), vec2(2.7, 4.1)); vec3 luz = vLuz * (1.0 + 0.045 * (sin(te) + sin(te * 1.73 + 1.3) * 0.7));
-  float sala = r3(R * 2.6 + 4.0) * 0.65 + r3(R * 6.0) * 0.35; // lo que refleja: rincones claros y oscuros
-  vec3 env = luz * (0.14 + 1.5 * smoothstep(0.32, 0.7, sala) * (0.6 + 0.4 * R.y) + 0.9 * q * q + 3.4 * pow(q, 12.0) + 20.0 * pow(q, 160.0) * j);
-  vec3 F = uFarolPos - vP; float df = length(F); F /= df; float af = max(0.0, 1.0 - pow(df / uFarolAlcance, 4.0)); af = af * af / (1.0 + df * df * 0.18); float rf = max(dot(R, F), 0.0);
-  env += uFarolColor * af * (0.12 * max(dot(N, F), 0.0) + 0.4 * pow(rf, 5.0) + 4.5 * pow(rf, 120.0));
-  vec3 fres = F0 + (1.0 - F0) * pow(1.0 - nv, 5.0) * 0.6, col = fres * mix(env, vec3(dot(env, vec3(0.4, 0.45, 0.15))) * vec3(1.1, 1.0, 0.82), 0.3) * sombra; // la luz de las llamas ya es naranja: sin esto la plata parecería cobre
-  // gema: el color sale de dentro, a destellos según la talla, y encima el reflejo de la cara
-  float dentro = pow(r3(refract(-V, N, 0.6) * 5.0 + G * 3.0), 2.0); vec3 g = F0 * (luz + uFarolColor * af * 0.5) * (0.25 + 4.5 * dentro) + env * (0.05 + 0.7 * pow(1.0 - nv, 4.0)); col = mix(col, g, joya);
-  gl_FragColor = vec4(mix(uNiebla, col, exp(-uDensidad * uDensidad * vZ * vZ)), 1.0);
-  #include <tonemapping_fragment>
-  #include <colorspace_fragment>
-  #include <dithering_fragment>
-}`;
+function hash3TSL(p) {
+  return fract(sin(dot(p, vec3(41.3, 289.1, 73.7))).mul(43758.5));
+}
+const ruido3TSL = Fn(([p]) => {
+  const i = floor(p);
+  const f0 = fract(p);
+  const f = f0.mul(f0).mul(float(3.0).sub(f0.mul(2.0)));
+  const a = mix(
+    mix(hash3TSL(i), hash3TSL(i.add(vec3(1, 0, 0))), f.x),
+    mix(hash3TSL(i.add(vec3(0, 1, 0))), hash3TSL(i.add(vec3(1, 1, 0))), f.x),
+    f.y
+  );
+  const b = mix(
+    mix(hash3TSL(i.add(vec3(0, 0, 1))), hash3TSL(i.add(vec3(1, 0, 1))), f.x),
+    mix(hash3TSL(i.add(vec3(0, 1, 1))), hash3TSL(i.add(vec3(1, 1, 1))), f.x),
+    f.y
+  );
+  return mix(a, b, f.z);
+});
+function hash2MazTSL(p) {
+  return fract(sin(dot(p, vec2(41.3, 289.1))).mul(43758.5));
+}
+const ruido2MazTSL = Fn(([p]) => {
+  const i = floor(p);
+  const f0 = fract(p);
+  const f = f0.mul(f0).mul(float(3.0).sub(f0.mul(2.0)));
+  return mix(
+    mix(hash2MazTSL(i), hash2MazTSL(i.add(vec2(1, 0))), f.x),
+    mix(hash2MazTSL(i.add(vec2(0, 1))), hash2MazTSL(i.add(vec2(1, 1))), f.x),
+    f.y
+  );
+});
+
 let relieves = null;
 function texturasTesoro() {
-  if (relieves) return relieves; const { lado, cuno, lecho } = relievesTesoro(), t = (d, repite) => { const x = new THREE.DataTexture(d, lado, lado); x.minFilter = THREE.LinearMipmapLinearFilter; x.magFilter = THREE.LinearFilter; x.generateMipmaps = true; x.anisotropy = 4; if (repite) x.wrapS = x.wrapT = THREE.RepeatWrapping; x.needsUpdate = true; return x; };
+  if (relieves) return relieves;
+  const { lado, cuno, lecho } = relievesTesoro();
+  const t = (d, repite) => {
+    const x = new THREE.DataTexture(d, lado, lado);
+    x.minFilter = THREE.LinearMipmapLinearFilter;
+    x.magFilter = THREE.LinearFilter;
+    x.generateMipmaps = true;
+    x.anisotropy = 4;
+    if (repite) x.wrapS = x.wrapT = THREE.RepeatWrapping;
+    x.needsUpdate = true;
+    return x;
+  };
   return (relieves = { cuno: t(cuno), lecho: t(lecho, true) });
+}
+
+function crearTexRef(dummy) {
+  let _val = null;
+  const node = texture(dummy);
+  const ref = {
+    get value() { return _val; },
+    set value(v) {
+      _val = v;
+      node.value = v || dummy;
+    }
+  };
+  return { ref, node };
 }
 
 export class Materiales {
   constructor(estilo, { relieve = true } = {}) {
     this.estilo = estilo; this.relieve = relieve; this.lista = []; this.fotos = new Set();
     const v3 = a => new THREE.Vector3(...a);
-    this.comunes = { uLuz: { value: null }, uDir: { value: null }, uNiebla: { value: v3(estilo.niebla) }, uDensidad: { value: estilo.densidad }, uTiempo: { value: 0 }, uOrigen: { value: new THREE.Vector3() }, uOjo: { value: new THREE.Vector3() },
-      uFarolPos: { value: new THREE.Vector3(0, -999, 0) }, uFarolColor: { value: new THREE.Vector3(1.5, 1.02, 0.62) }, uFarolAlcance: { value: 11 } };
+    const luzPair = crearTexRef(DUMMY_TEX);
+    const dirPair = crearTexRef(DUMMY_TEX);
+    this._tLuz = luzPair.node;
+    this._tDir = dirPair.node;
+    this.comunes = {
+      uLuz: luzPair.ref,
+      uDir: dirPair.ref,
+      uNiebla: uniform(v3(estilo.niebla)),
+      uDensidad: uniform(estilo.densidad),
+      uTiempo: uniform(0),
+      uOrigen: uniform(new THREE.Vector3()),
+      uOjo: uniform(new THREE.Vector3()),
+      uFarolPos: uniform(new THREE.Vector3(0, -999, 0)),
+      uFarolColor: uniform(new THREE.Vector3(1.5, 1.02, 0.62)),
+      uFarolAlcance: uniform(11)
+    };
     this.porClase = {};
-    for (const c of ['sala', 'pasillo']) { const s = estilo.superficies[c]; this.porClase[c] = { suelo: this.crear(s.suelo, { brillo: 0.12 }), pared: this.crear(s.pared), techo: this.crear(s.techo, { sinRelieve: true }) }; }
+    for (const c of ['sala', 'pasillo']) {
+      const s = estilo.superficies[c];
+      this.porClase[c] = {
+        suelo: this.crear(s.suelo, { brillo: 0.12 }),
+        pared: this.crear(s.pared),
+        techo: this.crear(s.techo, { sinRelieve: true })
+      };
+    }
     this.piedra = this.crear(estilo.piedra, { vertice: true });
     this.pintado = this.crear(null, { vertice: true, muebles: true });
     this.haces = null;
   }
+
   crear(sup, o = {}) {
-    const [carpeta, metros, tinte, gris] = sup || [null, 1, [1, 1, 1], 0], def = { DITHERING: '' };
-    if (carpeta) def.FOTO = ''; if (carpeta && this.relieve && !o.sinRelieve) def.RELIEVE = ''; if (o.vertice) def.LUZ_VERTICE = ''; if (o.muebles) { def.MUEBLES = ''; if (this.relieve) def.RELIEVE = ''; }
-    const m = new THREE.ShaderMaterial({ vertexShader: VERT, fragmentShader: FRAG, defines: def, uniforms: { ...this.comunes, uMetros: { value: metros }, uTinte: { value: new THREE.Vector3(...tinte) }, uGris: { value: gris }, uBrillo: { value: o.brillo ?? 0.04 },
-      uFoto: { value: carpeta ? this._foto(carpeta, 'diff', true) : null }, uRelieve: { value: carpeta && def.RELIEVE !== undefined ? this._foto(carpeta, 'nor', false) : null } } });
-    if (o.muebles) { const u = m.uniforms; u.uMadera = { value: this._foto('dark_wood', 'diff', true) }; u.uMetal = { value: this._foto('rust_coarse_01', 'diff', true) }; if (this.relieve) { u.uMaderaN = { value: this._foto('dark_wood', 'nor', false) }; u.uMetalN = { value: this._foto('rust_coarse_01', 'nor', false) }; } }
-    m.name = 'mazmorra-' + (carpeta || 'pintado'); this.lista.push(m); return m;
+    const [carpeta, metros, tinte, gris] = sup || [null, 1, [1, 1, 1], 0];
+    const tieneFoto = !!carpeta;
+    const tieneRelieve = tieneFoto && this.relieve && !o.sinRelieve;
+    const esVertice = !!o.vertice;
+    const esMuebles = !!o.muebles;
+    const c = this.comunes;
+
+    const uMetros = uniform(metros);
+    const uTinte = uniform(new THREE.Vector3(...tinte));
+    const uGris = uniform(gris);
+    const uBrillo = uniform(o.brillo ?? 0.04);
+
+    const texFoto = tieneFoto ? this._foto(carpeta, 'diff', true) : null;
+    const texRel = tieneRelieve ? this._foto(carpeta, 'nor', false) : null;
+    const tFoto = texFoto ? texture(texFoto) : null;
+    const tRel = texRel ? texture(texRel) : null;
+
+    const texMad = esMuebles ? this._foto('dark_wood', 'diff', true) : null;
+    const texMet = esMuebles ? this._foto('rust_coarse_01', 'diff', true) : null;
+    const texMadN = (esMuebles && this.relieve) ? this._foto('dark_wood', 'nor', false) : null;
+    const texMetN = (esMuebles && this.relieve) ? this._foto('rust_coarse_01', 'nor', false) : null;
+    const tMad = texMad ? texture(texMad) : null;
+    const tMet = texMet ? texture(texMet) : null;
+    const tMadN = texMadN ? texture(texMadN) : null;
+    const tMetN = texMetN ? texture(texMetN) : null;
+
+    const vUv = varying(uv().div(uMetros), 'vMazUv');
+    const vUvLuz = varying(attribute('uvLuz', 'vec2'), 'vMazUvLuz');
+    const vP = positionWorld.sub(c.uOrigen);
+    const vN = normalize(normalWorldGeometry);
+    const vZ = positionView.z.negate();
+
+    const vMat = esMuebles ? varying(attribute('aMat', 'float'), 'vMazMat') : null;
+    const vLuzA = esVertice ? varying(attribute('aLuz', 'vec3'), 'vMazLuz') : null;
+    const vDirA = esVertice ? varying(attribute('aDir', 'vec3'), 'vMazDir') : null;
+    const vTinteA = esVertice ? varying(attribute('aTinte', 'vec4'), 'vMazTinte') : null;
+
+    const m = new THREE.MeshBasicNodeMaterial({
+      name: 'mazmorra-' + (carpeta || 'pintado'),
+      dithering: true,
+      fog: false
+    });
+
+    m.colorNode = Fn(() => {
+      const G = normalize(vN);
+      const N = G.toVar();
+      const base = vec3(1.0).toVar();
+      const brillo = uBrillo.toVar();
+
+      const calcTangent = (normalG) => {
+        const refT = select(abs(normalG.y).greaterThan(0.7), vec3(1.0, 0.0, 0.0), normalize(vec3(normalG.z, 0.0, normalG.x.negate())));
+        const B = cross(normalG, refT);
+        return { T: refT, B };
+      };
+
+      if (tieneFoto && tFoto) {
+        const colF = tFoto.sample(vUv).rgb;
+        const g = dot(colF, vec3(0.3, 0.59, 0.11));
+        const mancha = tFoto.sample(vUv.mul(0.13).add(0.37)).g;
+        base.assign(mix(colF, vec3(g), uGris).mul(uTinte).mul(float(0.7).add(mancha.mul(0.75))));
+        if (tieneRelieve && tRel) {
+          const r = tRel.sample(vUv).xyz.mul(2.0).sub(1.0);
+          const { T, B } = calcTangent(G);
+          N.assign(normalize(G.mul(r.z).add(T.mul(r.x).add(B.mul(r.y)).mul(1.25))));
+        }
+        brillo.addAssign(g.mul(0.35));
+      }
+
+      const hueco = float(1.0).toVar();
+      const esHueso = float(0.0).toVar();
+      if (esMuebles && vMat && tMad && tMet) {
+        const girada = step(9.5, vMat);
+        const mt = vMat.sub(girada.mul(10.0));
+        const esMad = step(abs(mt.sub(1.0)), 0.4);
+        const esMet = step(abs(mt.sub(2.0)), 0.4);
+        esHueso.assign(step(abs(mt.sub(4.0)), 0.4));
+        const GR = vec3(0.3, 0.59, 0.11);
+        const cm = tMad.sample(vUv.mul(1.15)).rgb;
+        const ch = tMet.sample(vUv.mul(1.6)).rgb;
+        const lm = dot(cm, GR);
+        const lh = dot(ch, GR);
+        const gm = lm.div(0.049);
+        const gh = lh.div(0.065);
+        base.assign(mix(base, vec3(float(0.22).add(gm.mul(0.8))).mul(mix(vec3(1.0), cm.div(lm.add(0.004)).mul(vec3(0.44, 1.0, 1.5)), 0.25)), esMad));
+        base.assign(mix(base, vec3(float(0.35).add(gh.mul(0.65))).mul(mix(vec3(1.0), ch.div(lh.add(0.004)).mul(vec3(0.7, 1.0, 1.4)), 0.4)), esMet));
+        const tela = dot(tMet.sample(vUv.mul(0.55)).rgb, GR).div(0.065);
+        base.mulAssign(mix(1.0, float(0.45).add(tela.mul(0.6)), step(abs(mt.sub(3.0)), 0.4)));
+        const mugre = dot(tMet.sample(vUv.mul(0.7)).rgb, GR).div(0.065);
+        if (esVertice && vTinteA) {
+          hueco.assign(vTinteA.a.mul(vTinteA.a).mul(float(3.0).sub(vTinteA.a.mul(2.0))));
+        }
+        const huesoCol = mix(vec3(0.17, 0.12, 0.085), vec3(1.0), hueco)
+          .mul(mix(vec3(0.62, 0.52, 0.42), vec3(1.08), smoothstep(0.35, 1.25, mugre.add(hueco.mul(0.35)))))
+          .mul(float(0.9).add(gh.mul(0.12)));
+        base.assign(mix(base, huesoCol, esHueso));
+        if (this.relieve && tMadN && tMetN) {
+          const rm = tMadN.sample(vUv.mul(1.15)).xyz.mul(2.0).sub(1.0);
+          const rh = tMetN.sample(vUv.mul(1.6)).xyz.mul(2.0).sub(1.0);
+          const r0 = mix(mix(vec3(0.0, 0.0, 1.0), rm, esMad), rh, esMet);
+          const rxy = mix(r0.xy, r0.yx, girada);
+          const { T, B } = calcTangent(G);
+          N.assign(normalize(G.mul(r0.z).add(T.mul(rxy.x).add(B.mul(rxy.y)).mul(1.3))));
+        }
+      }
+
+      const V = normalize(c.uOjo.sub(vP));
+      const luz = vec3(0.0).toVar();
+      const D = vec3(0.0).toVar();
+      if (esVertice && vLuzA && vDirA && vTinteA) {
+        luz.assign(vLuzA);
+        D.assign(vDirA);
+        base.mulAssign(vTinteA.rgb);
+        if (esMuebles) {
+          brillo.assign(max(brillo, mix(vTinteA.a, vTinteA.a.mul(0.16), esHueso)));
+          luz.mulAssign(mix(1.0, float(0.45).add(hueco.mul(0.55)), esHueso));
+        } else {
+          brillo.assign(max(brillo, vTinteA.a));
+        }
+      } else {
+        const lRaw = this._tLuz.sample(vUvLuz).rgb;
+        luz.assign(lRaw.mul(lRaw).mul(ESCALA_LUZ));
+        D.assign(this._tDir.sample(vUvLuz).rgb.mul(2.0).sub(1.0));
+      }
+
+      const t = c.uTiempo.mul(7.0).add(dot(floor(vP.xz.div(9.0)), vec2(2.7, 4.1)));
+      luz.mulAssign(float(1.0).add(sin(t).add(sin(t.mul(1.73).add(1.3)).mul(0.7)).mul(0.045)));
+      const junta = length(D);
+      const L = D.div(max(junta, 0.001));
+      const cerca = max(dot(G, L), 0.0);
+      const rel = max(dot(N, L), 0.0);
+      const dif = luz.mul(mix(1.0, min(rel.add(0.18).div(cerca.add(0.18)), 2.4), min(junta.mul(1.15), 1.0)));
+      const H = normalize(L.add(V));
+      const esp = pow(max(dot(N, H), 0.0), 28.0).mul(junta);
+      const col = base.mul(dif).add(luz.mul(esp).mul(brillo).mul(mix(vec3(0.28), base, step(0.8, brillo)))).toVar();
+
+      const Fv = c.uFarolPos.sub(vP);
+      const df = max(length(Fv), 0.001);
+      const F = Fv.div(df);
+      const af0 = max(0.0, float(1.0).sub(pow(df.div(c.uFarolAlcance), 4.0)));
+      const af = af0.mul(af0).div(float(1.0).add(df.mul(df).mul(0.18)));
+      col.addAssign(c.uFarolColor.mul(af).mul(
+        base.mul(max(dot(N, F), 0.0))
+          .add(pow(max(dot(N, normalize(F.add(V))), 0.0), 24.0).mul(brillo).mul(0.25))
+      ));
+
+      if (esVertice && vTinteA) {
+        If(vTinteA.a.greaterThan(1.5), () => {
+          col.assign(vTinteA.rgb.mul(vTinteA.a).mul(float(0.85).add(sin(t.mul(1.4)).mul(0.15))));
+        });
+      }
+      const nFog = exp(c.uDensidad.mul(c.uDensidad).mul(vZ).mul(vZ).negate());
+      return mix(c.uNiebla, col, nFog);
+    })();
+
+    m.uniforms = {
+      ...c, uMetros, uTinte, uGris, uBrillo,
+      uFoto: tFoto, uRelieve: tRel,
+      ...(esMuebles ? { uMadera: tMad, uMetal: tMet, uMaderaN: tMadN, uMetalN: tMetN } : {})
+    };
+    m.userData.tslTipo = 'mazmorra-sup';
+    this.lista.push(m);
+    return m;
   }
-  // Se crea solo si la mazmorra tiene tesoros
+
   get oro() {
-    if (this._oro) return this._oro; const { cuno, lecho } = texturasTesoro(); this.fotos.add(cuno).add(lecho);
-    this._oro = new THREE.ShaderMaterial({ name: 'mazmorra-oro', vertexShader: VERT, fragmentShader: FRAG_ORO, defines: { DITHERING: '', MUEBLES: '', LUZ_VERTICE: '' }, uniforms: { ...this.comunes, uMetros: { value: 1 }, uCuno: { value: cuno }, uLecho: { value: lecho } } }); this.lista.push(this._oro); return this._oro;
+    if (this._oro) return this._oro;
+    const { cuno, lecho } = texturasTesoro();
+    this.fotos.add(cuno).add(lecho);
+    const tCuno = texture(cuno);
+    const tLecho = texture(lecho);
+    const c = this.comunes;
+    const vUv = uv();
+    const vP = positionWorld.sub(c.uOrigen);
+    const vN = normalize(normalWorldGeometry);
+    const vZ = positionView.z.negate();
+    const vMat = varying(attribute('aMat', 'float'), 'vOroMat');
+    const vLuz = varying(attribute('aLuz', 'vec3'), 'vOroLuz');
+    const vDir = varying(attribute('aDir', 'vec3'), 'vOroDir');
+    const vTinte = varying(attribute('aTinte', 'vec4'), 'vOroTinte');
+
+    this._oro = new THREE.MeshBasicNodeMaterial({ name: 'mazmorra-oro', dithering: true, fog: false });
+    this._oro.colorNode = Fn(() => {
+      const G = normalize(vN);
+      const N = G.toVar();
+      const F0 = vTinte.rgb.toVar();
+      const sombra = vTinte.a.toVar();
+      const lechoM = step(abs(vMat.sub(1.0)), 0.4);
+      const joya = step(abs(vMat.sub(3.0)), 0.4);
+      const cunoM = step(abs(vMat.sub(4.0)), 0.4);
+      const a = tLecho.sample(vUv);
+      const b = tCuno.sample(vUv);
+      const texT = mix(vec4(0.5, 0.5, 1.0, 1.0), mix(b, a, lechoM), max(lechoM, cunoM));
+      const px = dFdx(vP);
+      const py = dFdy(vP);
+      const ux = dFdx(vUv);
+      const uy = dFdy(vUv);
+      const T = px.mul(uy.y).sub(py.mul(ux.y)).toVar();
+      const B = py.mul(ux.x).sub(px.mul(uy.x)).toVar();
+      const s = ux.x.mul(uy.y).sub(ux.y.mul(uy.x));
+      const mVal = max(dot(T, T), dot(B, B));
+      const lejos = smoothstep(9.0, 2.0, vZ);
+      const r = texT.xy.mul(2.0).sub(1.0).mul(float(0.35).add(lejos.mul(0.65)));
+      If(mVal.greaterThan(1e-16), () => {
+        const k = sign(s).div(sqrt(mVal));
+        T.mulAssign(k);
+        B.mulAssign(k);
+        N.assign(normalize(
+          G.mul(sqrt(max(0.06, float(1.0).sub(dot(r, r)))))
+            .add(T.sub(G.mul(dot(T, G))).mul(r.x))
+            .add(B.sub(G.mul(dot(B, G))).mul(r.y))
+        ));
+      });
+      sombra.mulAssign(texT.b);
+      F0.mulAssign(mix(1.0, float(0.72).add(texT.a.mul(0.36)), lechoM));
+      const V = normalize(c.uOjo.sub(vP));
+      const R = reflect(V.negate(), N);
+      const j = length(vDir);
+      const L = vDir.div(max(j, 0.001));
+      const q = max(dot(R, L), 0.0);
+      const nv = max(dot(N, V), 0.0);
+      const te = c.uTiempo.mul(7.0).add(dot(floor(vP.xz.div(9.0)), vec2(2.7, 4.1)));
+      const luz = vLuz.mul(float(1.0).add(sin(te).add(sin(te.mul(1.73).add(1.3)).mul(0.7)).mul(0.045)));
+      const sala = ruido3TSL(R.mul(2.6).add(4.0)).mul(0.65).add(ruido3TSL(R.mul(6.0)).mul(0.35));
+      const env = luz.mul(
+        float(0.14).add(smoothstep(0.32, 0.7, sala).mul(1.5).mul(float(0.6).add(R.y.mul(0.4))))
+          .add(q.mul(q).mul(0.9)).add(pow(q, 12.0).mul(3.4)).add(pow(q, 160.0).mul(20.0).mul(j))
+      ).toVar();
+      const Fv = c.uFarolPos.sub(vP);
+      const df = max(length(Fv), 0.001);
+      const F = Fv.div(df);
+      const af0 = max(0.0, float(1.0).sub(pow(df.div(c.uFarolAlcance), 4.0)));
+      const af = af0.mul(af0).div(float(1.0).add(df.mul(df).mul(0.18)));
+      const rf = max(dot(R, F), 0.0);
+      env.addAssign(c.uFarolColor.mul(af).mul(max(dot(N, F), 0.0).mul(0.12).add(pow(rf, 5.0).mul(0.4)).add(pow(rf, 120.0).mul(4.5))));
+      const fres = F0.add(vec3(1.0).sub(F0).mul(pow(float(1.0).sub(nv), 5.0).mul(0.6)));
+      const col = fres.mul(mix(env, vec3(dot(env, vec3(0.4, 0.45, 0.15))).mul(vec3(1.1, 1.0, 0.82)), 0.3)).mul(sombra);
+      const dentro = pow(max(0.0, ruido3TSL(refract(V.negate(), N, 0.6).mul(5.0).add(G.mul(3.0)))), 2.0);
+      const gCol = F0.mul(luz.add(c.uFarolColor.mul(af).mul(0.5))).mul(float(0.25).add(dentro.mul(4.5)))
+        .add(env.mul(float(0.05).add(pow(float(1.0).sub(nv), 4.0).mul(0.7))));
+      const outCol = mix(col, gCol, joya);
+      return mix(c.uNiebla, outCol, exp(c.uDensidad.mul(c.uDensidad).mul(vZ).mul(vZ).negate()));
+    })();
+    this._oro.uniforms = { ...c, uCuno: tCuno, uLecho: tLecho };
+    this._oro.userData.tslTipo = 'mazmorra-oro';
+    this.lista.push(this._oro);
+    return this._oro;
   }
+
   _foto(...a) { const t = foto(...a); this.fotos.add(t); return t; }
   listas() { return Promise.all([...this.fotos].map(t => t.userData.lista)); }
   soltar() { for (const m of this.lista) m.dispose(); }
 }
 
+function uDe(u, def = 0) {
+  if (u && u.isNode) return u;
+  const src = u && typeof u === 'object' && 'value' in u ? u : { value: def };
+  return uniform(src.value).onFrameUpdate(() => src.value);
+}
+
 // Llamas y halos: un cuadro por luz, todos en un solo dibujo
 export function crearLlamas(luces, comunes) {
-  const n = luces.length * 2, g = new THREE.InstancedBufferGeometry(), q = new THREE.PlaneGeometry(1, 1); g.index = q.index; g.setAttribute('position', q.attributes.position); g.setAttribute('uv', q.attributes.uv);
+  const n = luces.length * 2, g = new THREE.InstancedBufferGeometry(), q = new THREE.PlaneGeometry(1, 1);
+  g.index = q.index; g.setAttribute('position', q.attributes.position); g.setAttribute('uv', q.attributes.uv);
   const sitio = new Float32Array(n * 4), color = new Float32Array(n * 4); let k = 0;
   for (const l of luces) {
     if (l.llama > 0) { sitio.set([l.x, l.y - 0.1, l.z, l.llama], k * 4); color.set([...l.color, 0], k * 4); k++; }
-    sitio.set([l.x, l.y + (l.llama ? 0.05 : 0), l.z, l.tono === 'abismo' ? 0 : l.halo ?? Math.max(0.5, l.llama * 4.2)], k * 4); color.set([...l.color, 1], k * 4); k++;
+    sitio.set([l.x, l.y + (l.llama ? 0.05 : 0), l.z, l.tono === 'abismo' ? 0 : l.halo ?? Math.max(0.5, l.llama * 4.2)], k * 4);
+    color.set([...l.color, 1], k * 4); k++;
   }
-  g.instanceCount = k; g.setAttribute('aSitio', new THREE.InstancedBufferAttribute(sitio, 4)); g.setAttribute('aColor', new THREE.InstancedBufferAttribute(color, 4));
-  const m = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { ...comunes },
-    vertexShader: /* glsl */`
-attribute vec4 aSitio, aColor; varying vec2 vUv; varying vec4 vC; varying float vZ, vF;
-void main() {
-  vUv = uv; vC = aColor; vF = dot(aSitio.xz, vec2(3.1, 5.7));
-  vec4 c = modelViewMatrix * vec4(aSitio.xyz, 1.0); vec2 q = position.xy;
-  if (aColor.w < 0.5) { vec4 a = modelViewMatrix * vec4(aSitio.xyz + vec3(0.0, (q.y + 0.42) * aSitio.w * 1.5, 0.0), 1.0); c = a; c.x += q.x * aSitio.w * 0.85; }
-  else { c.xy += q * aSitio.w; c.z += 0.25; }
-  vZ = -c.z; gl_Position = projectionMatrix * c;
-}`,
-    fragmentShader: /* glsl */`
-precision highp float; uniform float uTiempo, uDensidad; varying vec2 vUv; varying vec4 vC; varying float vZ, vF;
-float h(vec2 p) { return fract(sin(dot(p, vec2(41.3, 289.1))) * 43758.5); }
-float r(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h(i), h(i + vec2(1, 0)), f.x), mix(h(i + vec2(0, 1)), h(i + vec2(1, 1)), f.x), f.y); }
-void main() {
-  vec3 c; float n = exp(-uDensidad * uDensidad * vZ * vZ);
-  if (vC.w < 0.5) {
-    float y = vUv.y, t = uTiempo * 2.6 + vF, a = r(vec2(vUv.x * 5.0 + vF, y * 3.5 - t)) * 0.65 + r(vec2(vUv.x * 11.0 - vF, y * 7.0 - t * 1.8)) * 0.35;
-    float x = (vUv.x - 0.5) * 2.0 + (a - 0.5) * y * 1.1, w = 0.62 * sqrt(max(0.0, y * 4.0)) * (1.0 - y); w = min(w, 0.55);
-    float f = smoothstep(w, w * 0.15, abs(x)) * smoothstep(0.0, 0.08, y) * smoothstep(1.02, 0.45, y + a * 0.35);
-    c = mix(vC.rgb, mix(vC.rgb, vec3(1.0, 0.95, 0.8), 0.75), smoothstep(0.35, 0.95, f)) * f * 2.6;
-  } else { float d = length(vUv - 0.5) * 2.0, f = max(0.0, 1.0 - d); c = vC.rgb * f * f * f * (0.34 + 0.04 * sin(uTiempo * 9.0 + vF)); }
-  gl_FragColor = vec4(c * n, 1.0);
-  #include <tonemapping_fragment>
-  #include <colorspace_fragment>
-}` });
-  const malla = new THREE.Mesh(g, m); malla.frustumCulled = false; malla.renderOrder = 5; malla.name = 'mazmorra-llamas'; return malla;
+  g.instanceCount = k;
+  g.setAttribute('aSitio', new THREE.InstancedBufferAttribute(sitio, 4));
+  g.setAttribute('aColor', new THREE.InstancedBufferAttribute(color, 4));
+
+  const uTiempo = uDe(comunes.uTiempo, 0);
+  const uDensidad = uDe(comunes.uDensidad, 0.01);
+  const aSitio = attribute('aSitio', 'vec4');
+  const aColor = attribute('aColor', 'vec4');
+  const vC = varying(aColor, 'vLlamaC');
+  const vF = varying(dot(aSitio.xz, vec2(3.1, 5.7)), 'vLlamaF');
+  const cMv = modelViewMatrix.mul(vec4(aSitio.xyz, 1.0)).toVar();
+  const cPos = Fn(() => {
+    const qxy = positionLocal.xy;
+    const out = cMv.toVar();
+    If(aColor.w.lessThan(0.5), () => {
+      const a = modelViewMatrix.mul(vec4(aSitio.xyz.add(vec3(0.0, qxy.y.add(0.42).mul(aSitio.w).mul(1.5), 0.0)), 1.0));
+      out.assign(a);
+      out.x.addAssign(qxy.x.mul(aSitio.w).mul(0.85));
+    }).Else(() => {
+      out.xy.addAssign(qxy.mul(aSitio.w));
+      out.z.addAssign(0.25);
+    });
+    return out;
+  })();
+  const vZ = varying(cPos.z.negate(), 'vLlamaZ');
+
+  const m = new THREE.MeshBasicNodeMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false
+  });
+  m.vertexNode = cameraProjectionMatrix.mul(cPos);
+  m.colorNode = Fn(() => {
+    const vUv = uv();
+    const colOut = vec3(0.0).toVar();
+    const nFog = exp(uDensidad.mul(uDensidad).mul(vZ).mul(vZ).negate());
+    If(vC.w.lessThan(0.5), () => {
+      const y = vUv.y;
+      const t = uTiempo.mul(2.6).add(vF);
+      const a = ruido2MazTSL(vec2(vUv.x.mul(5.0).add(vF), y.mul(3.5).sub(t))).mul(0.65)
+        .add(ruido2MazTSL(vec2(vUv.x.mul(11.0).sub(vF), y.mul(7.0).sub(t.mul(1.8)))).mul(0.35));
+      const x = vUv.x.sub(0.5).mul(2.0).add(a.sub(0.5).mul(y).mul(1.1));
+      const w = min(float(0.55), sqrt(max(0.0, y.mul(4.0))).mul(float(1.0).sub(y)).mul(0.62));
+      const f = smoothstep(w, w.mul(0.15), abs(x)).mul(smoothstep(0.0, 0.08, y)).mul(smoothstep(1.02, 0.45, y.add(a.mul(0.35))));
+      colOut.assign(mix(vC.rgb, mix(vC.rgb, vec3(1.0, 0.95, 0.8), 0.75), smoothstep(0.35, 0.95, f)).mul(f).mul(2.6));
+    }).Else(() => {
+      const d = length(vUv.sub(0.5)).mul(2.0);
+      const f = max(0.0, float(1.0).sub(d));
+      colOut.assign(vC.rgb.mul(f).mul(f).mul(f).mul(float(0.34).add(sin(uTiempo.mul(9.0).add(vF)).mul(0.04))));
+    });
+    return colOut.mul(nFog);
+  })();
+  m.userData.tslTipo = 'mazmorra-llamas';
+  const malla = new THREE.Mesh(g, m);
+  malla.frustumCulled = false; malla.renderOrder = 5; malla.name = 'mazmorra-llamas';
+  return malla;
 }
 
 // Destellos del oro: estrellas de luz que se encienden un instante. `puntos`: [[x, y, z], …]. Un solo dibujo
 export function crearDestellos(puntos, comunes) {
-  const g = new THREE.InstancedBufferGeometry(), q = new THREE.PlaneGeometry(1, 1); g.index = q.index; g.setAttribute('position', q.attributes.position); g.setAttribute('uv', q.attributes.uv); g.setAttribute('aSitio', new THREE.InstancedBufferAttribute(new Float32Array(puntos.flat()), 3)); g.instanceCount = puntos.length;
-  const m = new THREE.ShaderMaterial({ name: 'mazmorra-destellos', transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { ...comunes },
-    vertexShader: `attribute vec3 aSitio; varying vec2 vUv; varying float vA; uniform float uTiempo;
-void main() { vUv = uv * 2.0 - 1.0; float f = fract(sin(dot(aSitio, vec3(12.9, 78.2, 37.7))) * 43758.5); vec4 c = modelViewMatrix * vec4(aSitio, 1.0); vec3 d = normalize((modelMatrix * vec4(aSitio, 1.0)).xyz - cameraPosition);
-vA = pow(max(0.0, sin(uTiempo * (0.9 + f) + f * 40.0 + dot(d, vec3(17.0, 23.0, 19.0)))), 14.0) * smoothstep(16.0, 5.0, -c.z); c.xy += position.xy * (0.07 + 0.07 * f) * (0.5 + 0.5 * vA); c.z += 0.03; gl_Position = projectionMatrix * c; }`,
-    fragmentShader: `precision highp float; varying vec2 vUv; varying float vA;
-void main() { vec2 p = abs(vUv); float r = length(vUv), e = max(0.0, 1.0 - r); float s = e * e * (0.018 / (p.x + 0.018) * max(0.0, 1.0 - p.y) + 0.018 / (p.y + 0.018) * max(0.0, 1.0 - p.x)) + 0.9 * pow(e, 9.0); gl_FragColor = vec4(vec3(1.0, 0.86, 0.55) * s * vA * 1.5, 1.0);
-#include <tonemapping_fragment>
-#include <colorspace_fragment>
-}` });
-  g.boundingSphere = new THREE.Sphere(); const caja = new THREE.Box3().setFromPoints(puntos.map(p => new THREE.Vector3(...p))); caja.getBoundingSphere(g.boundingSphere); g.boundingSphere.radius += 0.2;
-  const malla = new THREE.Mesh(g, m); malla.renderOrder = 6; malla.name = 'mazmorra-destellos'; return malla;
+  const g = new THREE.InstancedBufferGeometry(), q = new THREE.PlaneGeometry(1, 1);
+  g.index = q.index; g.setAttribute('position', q.attributes.position); g.setAttribute('uv', q.attributes.uv);
+  g.setAttribute('aSitio', new THREE.InstancedBufferAttribute(new Float32Array(puntos.flat()), 3));
+  g.instanceCount = puntos.length;
+
+  const uTiempo = uDe(comunes.uTiempo, 0);
+  const aSitio = attribute('aSitio', 'vec3');
+  const f = fract(sin(dot(aSitio, vec3(12.9, 78.2, 37.7))).mul(43758.5));
+  const c0 = modelViewMatrix.mul(vec4(aSitio, 1.0));
+  const wPos = modelWorldMatrix.mul(vec4(aSitio, 1.0)).xyz;
+  const d = normalize(wPos.sub(cameraPosition));
+  const aVal = pow(max(0.0, sin(uTiempo.mul(float(0.9).add(f)).add(f.mul(40.0)).add(dot(d, vec3(17.0, 23.0, 19.0))))), 14.0)
+    .mul(smoothstep(16.0, 5.0, c0.z.negate()));
+  const vA = varying(aVal, 'vDestA');
+  const vUv = varying(uv().mul(2.0).sub(1.0), 'vDestUv');
+  const esc = float(0.07).add(f.mul(0.07)).mul(float(0.5).add(aVal.mul(0.5)));
+  const cFinal = vec4(c0.xy.add(positionLocal.xy.mul(esc)), c0.z.add(0.03), c0.w);
+
+  const m = new THREE.MeshBasicNodeMaterial({
+    name: 'mazmorra-destellos', transparent: true, depthWrite: false,
+    blending: THREE.AdditiveBlending, fog: false
+  });
+  m.vertexNode = cameraProjectionMatrix.mul(cFinal);
+  m.colorNode = Fn(() => {
+    const p = abs(vUv);
+    const r = length(vUv);
+    const e = max(0.0, float(1.0).sub(r));
+    const s = e.mul(e).mul(
+      float(0.018).div(p.x.add(0.018)).mul(max(0.0, float(1.0).sub(p.y)))
+        .add(float(0.018).div(p.y.add(0.018)).mul(max(0.0, float(1.0).sub(p.x))))
+    ).add(pow(e, 9.0).mul(0.9));
+    return vec3(1.0, 0.86, 0.55).mul(s).mul(vA).mul(1.5);
+  })();
+  m.userData.tslTipo = 'mazmorra-destellos';
+  g.boundingSphere = new THREE.Sphere();
+  const caja = new THREE.Box3().setFromPoints(puntos.map(p => new THREE.Vector3(...p)));
+  caja.getBoundingSphere(g.boundingSphere);
+  g.boundingSphere.radius += 0.2;
+  const malla = new THREE.Mesh(g, m);
+  malla.renderOrder = 6; malla.name = 'mazmorra-destellos';
+  return malla;
 }
 
 // Haces de luz que bajan de las vidrieras: { x, y, z, dx, dy, dz (hacia dónde caen), ancho, alto, largo, color }. Un solo dibujo
 export function crearHaces(lista, comunes) {
-  const pos = [], uv = [], col = [], idx = [];
+  const pos = [], uvArr = [], col = [], idx = [];
   for (const h of lista) {
-    const l = Math.hypot(h.dx, h.dz) || 1, lx = -h.dz / l, lz = h.dx / l; // a lo ancho de la ventana
-    const plano = (a, b) => { const n = pos.length / 3; for (const [p, v] of [[a, 0], [b, 1]]) for (const u of [0, 1]) { pos.push(p[0] + h.dx * h.largo * u, p[1] + h.dy * h.largo * u, p[2] + h.dz * h.largo * u); uv.push(u, v); col.push(...h.color); } idx.push(n, n + 1, n + 2, n + 1, n + 3, n + 2); };
+    const l = Math.hypot(h.dx, h.dz) || 1, lx = -h.dz / l, lz = h.dx / l;
+    const plano = (a, b) => {
+      const n = pos.length / 3;
+      for (const [p, v] of [[a, 0], [b, 1]]) for (const u of [0, 1]) {
+        pos.push(p[0] + h.dx * h.largo * u, p[1] + h.dy * h.largo * u, p[2] + h.dz * h.largo * u);
+        uvArr.push(u, v); col.push(...h.color);
+      }
+      idx.push(n, n + 1, n + 2, n + 1, n + 3, n + 2);
+    };
     for (const k of [-0.55, 0, 0.55]) plano([h.x + lx * h.ancho * k, h.y, h.z + lz * h.ancho * k], [h.x + lx * h.ancho * k, h.y + h.alto, h.z + lz * h.ancho * k]);
     for (const k of [0.3, 0.7]) plano([h.x - lx * h.ancho, h.y + h.alto * k, h.z - lz * h.ancho], [h.x + lx * h.ancho, h.y + h.alto * k, h.z + lz * h.ancho]);
   }
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setAttribute('aColor', new THREE.Float32BufferAttribute(col, 3)); g.setIndex(idx); g.computeBoundingSphere();
-  const m = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, uniforms: { ...comunes },
-    vertexShader: 'attribute vec3 aColor; varying vec2 vUv; varying vec3 vC; varying float vZ; void main(){ vUv = uv; vC = aColor; vec4 v = modelViewMatrix * vec4(position, 1.0); vZ = -v.z; gl_Position = projectionMatrix * v; }',
-    fragmentShader: `precision highp float; varying vec2 vUv; varying vec3 vC; varying float vZ; uniform float uTiempo, uDensidad;
-void main(){ float b = smoothstep(0.0, 0.3, vUv.y) * smoothstep(1.0, 0.7, vUv.y), l = smoothstep(0.0, 0.06, vUv.x) * pow(1.0 - vUv.x, 1.3);
-float p = 0.75 + 0.25 * sin(vUv.x * 9.0 - uTiempo * 0.35 + vUv.y * 5.0) * sin(vUv.y * 11.0 + uTiempo * 0.21);
-gl_FragColor = vec4(vC * b * l * p * exp(-uDensidad * uDensidad * vZ * vZ) * smoothstep(0.5, 4.0, vZ), 1.0);
-#include <tonemapping_fragment>
-#include <colorspace_fragment>
-}` });
-  const malla = new THREE.Mesh(g, m); malla.renderOrder = 4; malla.name = 'mazmorra-haces'; return malla;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvArr, 2));
+  g.setAttribute('aColor', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx); g.computeBoundingSphere();
+
+  const uTiempo = uDe(comunes.uTiempo, 0);
+  const uDensidad = uDe(comunes.uDensidad, 0.01);
+  const vC = varying(attribute('aColor', 'vec3'), 'vHazC');
+  const vZ = positionView.z.negate();
+  const m = new THREE.MeshBasicNodeMaterial({
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending, fog: false
+  });
+  m.colorNode = Fn(() => {
+    const vUv = uv();
+    const b = smoothstep(0.0, 0.3, vUv.y).mul(smoothstep(1.0, 0.7, vUv.y));
+    const l = smoothstep(0.0, 0.06, vUv.x).mul(pow(max(0.0, float(1.0).sub(vUv.x)), 1.3));
+    const p = float(0.75).add(sin(vUv.x.mul(9.0).sub(uTiempo.mul(0.35)).add(vUv.y.mul(5.0))).mul(sin(vUv.y.mul(11.0).add(uTiempo.mul(0.21)))).mul(0.25));
+    return vC.mul(b).mul(l).mul(p).mul(exp(uDensidad.mul(uDensidad).mul(vZ).mul(vZ).negate())).mul(smoothstep(0.5, 4.0, vZ));
+  })();
+  m.userData.tslTipo = 'mazmorra-haces';
+  const malla = new THREE.Mesh(g, m);
+  malla.renderOrder = 4; malla.name = 'mazmorra-haces';
+  return malla;
 }

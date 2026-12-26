@@ -1525,55 +1525,54 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
         waterDetTex = detLoaded;
       } catch (_) { /* entorno sin cargador de texturas */ }
     }
-    const matWater = new THREE.MeshLambertMaterial({
-      vertexColors: true,
+    const MatLam = THREE.MeshLambertNodeMaterial || THREE.MeshLambertMaterial;
+    const matWater = new MatLam({
+      vertexColors: !THREE.TSL,
       transparent: true,
       opacity: 0.76,
       side: THREE.DoubleSide
     });
-    if (THREE.ShaderChunk) {
-      matWater.onBeforeCompile = shader => {
-        shader.uniforms.uTime = waterU.uTime;
-        shader.uniforms.tNorm = { value: waterNormTex };
-        shader.uniforms.tAguaDet = { value: waterDetTex };
-        shader.uniforms.uDetOn = waterU.uDetOn;
-        shader.uniforms.uAguaHonda = { value: new THREE.Color('#1f5f74') };
-        shader.uniforms.uAguaClara = { value: new THREE.Color('#3aa0b8') };
-        shader.uniforms.uCielo = waterU.uCielo;
-        shader.vertexShader = shader.vertexShader
-          .replace('#include <common>', '#include <common>\nvarying vec2 vMundo;\nvarying vec3 vMundo3;')
-          .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vMundo = (modelMatrix * vec4(transformed, 1.0)).xz;\n  vMundo3 = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-        shader.fragmentShader = shader.fragmentShader
-          .replace('#include <common>', '#include <common>\nvarying vec2 vMundo;\nvarying vec3 vMundo3;\nuniform float uTime;\nuniform sampler2D tNorm;\nuniform sampler2D tAguaDet;\nuniform float uDetOn;\nuniform vec3 uAguaHonda;\nuniform vec3 uAguaClara;\nuniform vec3 uCielo;')
-          .replace('#include <color_fragment>', `#include <color_fragment>
-            vec2 p = vMundo;
-            float o1 = sin(p.x * 0.35 + uTime * 0.9) + sin(p.y * 0.42 - uTime * 0.7);
-            float o2 = sin((p.x + p.y) * 0.9 + uTime * 1.6) + sin((p.x - p.y) * 0.7 - uTime * 1.2);
-            vec2 n1 = texture2D(tNorm, p * 0.035 + vec2(uTime * 0.010, uTime * 0.006)).rg * 2.0 - 1.0;
-            vec2 n2 = texture2D(tNorm, p * 0.07 - vec2(uTime * 0.008, uTime * 0.013)).rg * 2.0 - 1.0;
-            vec2 nrm = (n1 + n2) * 0.5;
-            float rizo = clamp(0.5 + 0.2 * o1 + 0.1 * o2 + 0.35 * dot(nrm, vec2(0.7, 0.7)), 0.0, 1.0);
-            vec3 agua = mix(uAguaHonda, uAguaClara, rizo);
-            agua *= 1.0 + 0.12 * dot(nrm, vec2(0.7, 0.7));
-            if (uDetOn > 0.5) {
-              vec3 detAgua = texture2D(tAguaDet, p * 0.08 + nrm * 0.03 + vec2(uTime * 0.010, -uTime * 0.007)).rgb;
-              float dCamAgua = length(cameraPosition - vMundo3);
-              float pesoDet = 0.26 * (1.0 - smoothstep(45.0, 160.0, dCamAgua));
-              agua = mix(agua, agua * 0.58 + detAgua * 0.62, pesoDet);
-            }
-            float fino = sin(p.x * 1.7 + uTime * 1.1) * sin(p.y * 1.5 - uTime * 0.9);
-            agua += vec3(0.04 * fino + smoothstep(1.4, 1.9, o1 + 0.5 * o2) * 0.08);
-            #ifdef USE_COLOR
-              agua = mix(agua, vec3(0.92, 0.97, 1.0), smoothstep(0.45, 1.0, vColor.r));
-            #endif
-            vec3 vista = normalize(cameraPosition - vMundo3);
-            float fresnel = 0.03 + 0.97 * pow(1.0 - clamp(vista.y, 0.0, 1.0), 4.0);
-            agua = mix(agua, uCielo, clamp(fresnel * 0.85, 0.0, 0.9));
-            diffuseColor.rgb = agua;
-            #ifdef USE_COLOR
-              diffuseColor.a *= vColor.g;
-            #endif`);
-      };
+    if (THREE.TSL && matWater.isNodeMaterial) {
+      const TSL = THREE.TSL;
+      const uTimeW = waterU.uTime.isNode ? waterU.uTime : TSL.uniform(waterU.uTime.value || 0).onFrameUpdate(() => waterU.uTime.value || 0);
+      const tNormW = TSL.texture(waterNormTex);
+      const tDetW = TSL.texture(waterDetTex);
+      const uDetOnW = waterU.uDetOn.isNode ? waterU.uDetOn : TSL.uniform(waterU.uDetOn.value || 0).onFrameUpdate(() => waterU.uDetOn.value || 0);
+      const uAguaHonda = TSL.uniform(new THREE.Color('#1f5f74'));
+      const uAguaClara = TSL.uniform(new THREE.Color('#3aa0b8'));
+      const uCieloW = waterU.uCielo.isNode ? waterU.uCielo : TSL.uniform(waterU.uCielo.value).onFrameUpdate(() => waterU.uCielo.value);
+      const resW = TSL.Fn((_, builder) => {
+        const p3 = TSL.positionWorld;
+        const p = p3.xz;
+        const o1 = TSL.sin(p.x.mul(0.35).add(uTimeW.mul(0.9))).add(TSL.sin(p.y.mul(0.42).sub(uTimeW.mul(0.7))));
+        const o2 = TSL.sin(p.x.add(p.y).mul(0.9).add(uTimeW.mul(1.6))).add(TSL.sin(p.x.sub(p.y).mul(0.7).sub(uTimeW.mul(1.2))));
+        const n1 = tNormW.sample(p.mul(0.035).add(TSL.vec2(uTimeW.mul(0.010), uTimeW.mul(0.006)))).rg.mul(2.0).sub(1.0);
+        const n2 = tNormW.sample(p.mul(0.07).sub(TSL.vec2(uTimeW.mul(0.008), uTimeW.mul(0.013)))).rg.mul(2.0).sub(1.0);
+        const nrm = n1.add(n2).mul(0.5);
+        const rizo = TSL.clamp(TSL.float(0.5).add(o1.mul(0.2)).add(o2.mul(0.1)).add(TSL.dot(nrm, TSL.vec2(0.7, 0.7)).mul(0.35)), 0.0, 1.0);
+        const agua = TSL.mix(uAguaHonda, uAguaClara, rizo).mul(TSL.float(1.0).add(TSL.dot(nrm, TSL.vec2(0.7, 0.7)).mul(0.12))).toVar();
+        TSL.If(uDetOnW.greaterThan(0.5), () => {
+          const detAgua = tDetW.sample(p.mul(0.08).add(nrm.mul(0.03)).add(TSL.vec2(uTimeW.mul(0.010), uTimeW.mul(-0.007)))).rgb;
+          const dCamAgua = TSL.length(TSL.cameraPosition.sub(p3));
+          const pesoDet = TSL.float(0.26).mul(TSL.float(1.0).sub(TSL.smoothstep(45.0, 160.0, dCamAgua)));
+          agua.assign(TSL.mix(agua, agua.mul(0.58).add(detAgua.mul(0.62)), pesoDet));
+        });
+        const fino = TSL.sin(p.x.mul(1.7).add(uTimeW.mul(1.1))).mul(TSL.sin(p.y.mul(1.5).sub(uTimeW.mul(0.9))));
+        agua.addAssign(TSL.vec3(fino.mul(0.04).add(TSL.smoothstep(1.4, 1.9, o1.add(o2.mul(0.5))).mul(0.08))));
+        let outA = TSL.float(0.76);
+        if (builder.geometry && builder.geometry.hasAttribute('color')) {
+          const vc = TSL.vertexColor();
+          agua.assign(TSL.mix(agua, TSL.vec3(0.92, 0.97, 1.0), TSL.smoothstep(0.45, 1.0, vc.r)));
+          outA = outA.mul(vc.g);
+        }
+        const vista = TSL.normalize(TSL.cameraPosition.sub(p3));
+        const fresnel = TSL.float(0.03).add(TSL.pow(TSL.float(1.0).sub(TSL.clamp(vista.y, 0.0, 1.0)), 4.0).mul(0.97));
+        agua.assign(TSL.mix(agua, uCieloW, TSL.clamp(fresnel.mul(0.85), 0.0, 0.9)));
+        return TSL.vec4(agua, outA);
+      })();
+      matWater.colorNode = resW.rgb;
+      matWater.opacityNode = resW.a;
+      matWater.userData.tslTipo = 'village-river-water';
     }
     const matFoliage = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.78, metalness: 0.05 });
     const matSilueta = new THREE.MeshLambertMaterial({ color: '#ffffff' });   // siluetas de árboles lejanos (color por instancia)
@@ -1650,7 +1649,7 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
         tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
         tex.needsUpdate = true;
       }
-      const MatCallePbr = THREE.MeshPhysicalMaterial || THREE.MeshStandardMaterial;
+      const MatCallePbr = THREE.MeshPhysicalNodeMaterial || THREE.MeshStandardNodeMaterial || THREE.MeshPhysicalMaterial || THREE.MeshStandardMaterial;
       const matOpts = Object.assign({
         map: tex || null,
         bumpMap: tex || null,
@@ -1670,32 +1669,29 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
       const m = new MatCallePbr(matOpts);
       const Rst = getRelieve();
       if (Rst && tex) Rst.aplicarRelieveFoto(THREE, m, tex, { fuerza: 3.8, escala: 1.35, rugMin: 0.48, rugMax: 0.92, env: 1.0 });
-      if (alphaBorde) {
-        m.userData = Object.assign(m.userData || {}, { alphaBorde: true, texId });
-        m.customProgramCacheKey = () => 'calle-urbana-borde-' + texId;
-        m.onBeforeCompile = shader => {
-          shader.vertexShader = shader.vertexShader
-            .replace('#include <common>', '#include <common>\nattribute float aCalleFade;\nattribute float aCalleBorde;\nvarying vec3 vCalleWorld;\nvarying vec2 vCalleUv;\nvarying float vCalleFade;')
-            .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCalleWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;\nvCalleUv = vec2(aCalleBorde, uv.y);\nvCalleFade = aCalleFade;');
-          shader.fragmentShader = shader.fragmentShader
-            .replace('#include <common>', [
-              '#include <common>',
-              'varying vec3 vCalleWorld;',
-              'varying vec2 vCalleUv;',
-              'varying float vCalleFade;',
-              'float calleHash2(vec2 p) { p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 43.21); return fract(p.x * p.y); }',
-              'float calleNoise2(vec2 p) { vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f); return mix(mix(calleHash2(i), calleHash2(i + vec2(1.0, 0.0)), u.x), mix(calleHash2(i + vec2(0.0, 1.0)), calleHash2(i + vec2(1.0, 1.0)), u.x), u.y); }'
-            ].join('\n'))
-            .replace('#include <color_fragment>', [
-              '#include <color_fragment>',
-              'float dB = min(vCalleUv.x, 1.0 - vCalleUv.x);',
-              'float nB = (calleNoise2(vCalleWorld.xz * 0.65 + 1.7) * 0.65 + calleNoise2(vCalleWorld.xz * 2.1 - 3.4) * 0.35 - 0.5) * 0.095;',
-              'float edgeAlpha = smoothstep(0.015, 0.145, dB + nB) * clamp(vCalleFade, 0.0, 1.0);',
-              'float dustMix = smoothstep(0.22, 0.04, dB) * 0.28;',
-              'diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.56, 0.52, 0.45), dustMix);',
-              'diffuseColor.a *= edgeAlpha;'
-            ].join('\n'));
-        };
+      if (alphaBorde && THREE.TSL) {
+        const TSL = THREE.TSL;
+        const calleHash2 = p => TSL.fract(TSL.sin(TSL.dot(p, TSL.vec2(127.1, 311.7))).mul(43758.5453));
+        const calleNoise2 = TSL.Fn(([p]) => {
+          const i = TSL.floor(p), f = TSL.fract(p);
+          const u = f.mul(f).mul(TSL.float(3.0).sub(f.mul(2.0)));
+          return TSL.mix(
+            TSL.mix(calleHash2(i), calleHash2(i.add(TSL.vec2(1.0, 0.0))), u.x),
+            TSL.mix(calleHash2(i.add(TSL.vec2(0.0, 1.0))), calleHash2(i.add(TSL.vec2(1.0, 1.0))), u.x),
+            u.y
+          );
+        });
+        const vCalleBorde = TSL.varying(TSL.attribute('aCalleBorde', 'float'), 'vCalleBorde');
+        const vCalleFade = TSL.varying(TSL.attribute('aCalleFade', 'float'), 'vCalleFade');
+        const vCalleWorld = TSL.positionWorld;
+        const dB = TSL.min(vCalleBorde, TSL.float(1.0).sub(vCalleBorde));
+        const nB = calleNoise2(vCalleWorld.xz.mul(0.65).add(1.7)).mul(0.65)
+          .add(calleNoise2(vCalleWorld.xz.mul(2.1).sub(3.4)).mul(0.35)).sub(0.5).mul(0.095);
+        const edgeAlpha = TSL.smoothstep(0.015, 0.145, dB.add(nB)).mul(TSL.clamp(vCalleFade, 0.0, 1.0));
+        const dustMix = TSL.smoothstep(0.22, 0.04, dB).mul(0.28);
+        m.colorNode = TSL.mix(TSL.materialColor.rgb, TSL.vec3(0.56, 0.52, 0.45), dustMix);
+        m.opacityNode = TSL.materialOpacity.mul(edgeAlpha);
+        m.userData = Object.assign(m.userData || {}, { alphaBorde: true, texId, tslTipo: 'calle-urbana-borde' });
       }
       streetMatCache.set(cacheKey, m);
       return m;
@@ -1756,7 +1752,8 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
       const entry = ROOF_TEXTURES.find(t => t.id === texId);
       if (!entry) return matAtlas;
       const tex = getRoofTextureById(texId);
-      const m = new THREE.MeshStandardMaterial({
+      const MatRoof = THREE.MeshStandardNodeMaterial || THREE.MeshStandardMaterial;
+      const m = new MatRoof({
         map: tex || null,
         bumpMap: tex || null,
         bumpScale: 0.09,
@@ -1766,21 +1763,22 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
       });
       const Rrf = getRelieve();
       if (Rrf && tex) Rrf.aplicarRelieveFoto(THREE, m, tex, { fuerza: 3.5, escala: 1.28, rugMin: texId === 't05' ? 0.34 : 0.46, rugMax: texId === 't05' ? 0.74 : 0.86, env: 1.05 });
-      // En tejados de colores (azul L2, turquesa élfico, rojo comercio…), desatura suavemente la base
-      // cuando vColor tiene color vivo para que las tejas reales tomen el tono sin quedar apagadas.
-      if (!staticTintHex && THREE.ShaderChunk) {
-        m.onBeforeCompile = shader => {
-          shader.fragmentShader = shader.fragmentShader.replace(
-            '#include <color_fragment>',
-            `#if defined( USE_COLOR ) || defined( USE_COLOR_ALPHA )
-              float _rLum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
-              float _rSat = max(vColor.r, max(vColor.g, vColor.b)) - min(vColor.r, min(vColor.g, vColor.b));
-              vec3 _rBase = mix(diffuseColor.rgb, vec3(min(1.0, _rLum * 1.45)), smoothstep(0.06, 0.25, _rSat));
-              diffuseColor.rgb = _rBase * vColor.rgb;
-              diffuseColor.a *= vColor.a;
-            #endif`
-          );
-        };
+      if (!staticTintHex && THREE.TSL && m.isNodeMaterial) {
+        const TSL = THREE.TSL;
+        m.vertexColors = false;
+        const resR = TSL.Fn((_, builder) => {
+          const base = TSL.materialColor;
+          if (builder.geometry && builder.geometry.hasAttribute('color')) {
+            const vc = TSL.vertexColor();
+            const rLum = TSL.dot(base.rgb, TSL.vec3(0.299, 0.587, 0.114));
+            const rSat = TSL.max(vc.r, TSL.max(vc.g, vc.b)).sub(TSL.min(vc.r, TSL.min(vc.g, vc.b)));
+            const rBase = TSL.mix(base.rgb, TSL.vec3(TSL.min(1.0, rLum.mul(1.45))), TSL.smoothstep(0.06, 0.25, rSat));
+            return TSL.vec4(rBase.mul(vc.rgb), base.a.mul(vc.a));
+          }
+          return base;
+        })();
+        m.colorNode = resR.rgb;
+        m.userData = Object.assign(m.userData || {}, { tslTipo: 'village-roof-tint' });
       }
       roofMatCache.set(clave, m);
       return m;
@@ -2012,7 +2010,7 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
       if (extraMatCache.has(key)) return extraMatCache.get(key);
       const tex = getExtraPhotoTex('assets/texturas/suelo/' + texId + '.jpg', false);
       const trimTex = getExtraPhotoTex('assets/texturas/piedra/' + (archCfg.trim || 't09') + '.jpg', false);
-      const MatPlazaCtor = THREE.MeshPhysicalMaterial || THREE.MeshStandardMaterial;
+      const MatPlazaCtor = THREE.MeshPhysicalNodeMaterial || THREE.MeshStandardNodeMaterial || THREE.MeshPhysicalMaterial || THREE.MeshStandardMaterial;
       const m = new MatPlazaCtor(Object.assign({
         map: tex || null,
         bumpMap: tex || null,
@@ -2023,39 +2021,32 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
         polygonOffset: true,
         polygonOffsetFactor: -1,
         polygonOffsetUnits: -2
-      }, THREE.MeshPhysicalMaterial ? { clearcoat: 0.08, clearcoatRoughness: 0.42 } : {}));
+      }, (THREE.MeshPhysicalNodeMaterial || THREE.MeshPhysicalMaterial) ? { clearcoat: 0.08, clearcoatRoughness: 0.42 } : {}));
       const Rpl = getRelieve();
       if (Rpl && tex) Rpl.aplicarRelieveFoto(THREE, m, tex, { fuerza: 3.8, escala: 1.35, rugMin: 0.48, rugMax: 0.90, env: 1.02 });
-      if (THREE.ShaderChunk) {
-        m.customProgramCacheKey = () => 'plaza-pbr-v2-' + styleKey + '-' + texId;
-        m.onBeforeCompile = shader => {
-          shader.uniforms.tPlazaTrim = { value: trimTex || tex || waterDetTex };
-          shader.vertexShader = shader.vertexShader
-            .replace('#include <common>', '#include <common>\nvarying vec2 vPlazaLocal;')
-            .replace('#include <begin_vertex>', '#include <begin_vertex>\nvPlazaLocal = position.xz;');
-          shader.fragmentShader = shader.fragmentShader
-            .replace('#include <common>', '#include <common>\nvarying vec2 vPlazaLocal;\nuniform sampler2D tPlazaTrim;')
-            .replace('#include <color_fragment>', `#include <color_fragment>
-              {
-                float rP = length(vPlazaLocal);
-                float angP = atan(vPlazaLocal.y, vPlazaLocal.x);
-                vec3 trimCol = texture2D(tPlazaTrim, vPlazaLocal * 0.34).rgb * vec3(1.06, 1.03, 0.98);
-                // Anillos arquitectónicos de piedra labrada en torno a la fuente, paseo intermedio y perímetro
-                float rFuente = smoothstep(4.55, 4.72, rP) * (1.0 - smoothstep(5.55, 5.72, rP));
-                float rPaseo  = smoothstep(10.05, 10.18, rP) * (1.0 - smoothstep(10.65, 10.78, rP));
-                float rBorde  = smoothstep(14.35, 14.55, rP);
-                // Verdugadas radiales suaves cada 45° entre la fuente y el paseo
-                float radAng = abs(fract((angP / 6.2831853) * 8.0 + 0.5) - 0.5) * 2.0;
-                float rVerdugada = (1.0 - smoothstep(0.0, 0.24 / max(4.0, rP), radAng * 0.55)) * smoothstep(5.45, 5.75, rP) * (1.0 - smoothstep(14.1, 14.45, rP));
-                float mTrim = clamp(max(max(rFuente, rPaseo), max(rBorde, rVerdugada * 0.72)), 0.0, 1.0);
-                diffuseColor.rgb = mix(diffuseColor.rgb, trimCol, mTrim * 0.78);
-                // Juntas sutiles de despiece de losas y leve sombreado húmedo junto a la fuente
-                float junta = smoothstep(0.02, 0.0, abs(fract(rP * 0.95) - 0.5)) * 0.08;
-                float aoFuente = 1.0 - 0.16 * (1.0 - smoothstep(4.0, 6.2, rP));
-                float microVar = 0.94 + 0.12 * sin(vPlazaLocal.x * 0.42 + cos(vPlazaLocal.y * 0.37));
-                diffuseColor.rgb *= (1.0 - junta) * aoFuente * microVar;
-              }`);
-        };
+      if (THREE.TSL && m.isNodeMaterial) {
+        const TSL = THREE.TSL;
+        const tPlazaTrim = TSL.texture(trimTex || tex || waterDetTex);
+        const vPlazaLocal = TSL.varying(TSL.positionLocal.xz, 'vPlazaLocal');
+        m.colorNode = TSL.Fn(() => {
+          const base = TSL.materialColor.rgb;
+          const rP = TSL.length(vPlazaLocal);
+          const angP = TSL.atan(vPlazaLocal.y, vPlazaLocal.x);
+          const trimCol = tPlazaTrim.sample(vPlazaLocal.mul(0.34)).rgb.mul(TSL.vec3(1.06, 1.03, 0.98));
+          const rFuente = TSL.smoothstep(4.55, 4.72, rP).mul(TSL.float(1.0).sub(TSL.smoothstep(5.55, 5.72, rP)));
+          const rPaseo = TSL.smoothstep(10.05, 10.18, rP).mul(TSL.float(1.0).sub(TSL.smoothstep(10.65, 10.78, rP)));
+          const rBorde = TSL.smoothstep(14.35, 14.55, rP);
+          const radAng = TSL.abs(TSL.fract(angP.div(6.2831853).mul(8.0).add(0.5)).sub(0.5)).mul(2.0);
+          const rVerdugada = TSL.float(1.0).sub(TSL.smoothstep(0.0, TSL.float(0.24).div(TSL.max(4.0, rP)), radAng.mul(0.55)))
+            .mul(TSL.smoothstep(5.45, 5.75, rP)).mul(TSL.float(1.0).sub(TSL.smoothstep(14.1, 14.45, rP)));
+          const mTrim = TSL.clamp(TSL.max(TSL.max(rFuente, rPaseo), TSL.max(rBorde, rVerdugada.mul(0.72))), 0.0, 1.0);
+          const col = TSL.mix(base, trimCol, mTrim.mul(0.78));
+          const junta = TSL.smoothstep(0.02, 0.0, TSL.abs(TSL.fract(rP.mul(0.95)).sub(0.5))).mul(0.08);
+          const aoFuente = TSL.float(1.0).sub(TSL.float(1.0).sub(TSL.smoothstep(4.0, 6.2, rP)).mul(0.16));
+          const microVar = TSL.float(0.94).add(TSL.sin(vPlazaLocal.x.mul(0.42).add(TSL.cos(vPlazaLocal.y.mul(0.37)))).mul(0.12));
+          return col.mul(TSL.float(1.0).sub(junta)).mul(aoFuente).mul(microVar);
+        })();
+        m.userData = Object.assign(m.userData || {}, { tslTipo: 'plaza-pbr-v2' });
       }
       extraMatCache.set(key, m);
       return m;
@@ -2065,7 +2056,7 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
     const createFountainWaterMaterial = (impactRadius = 2.05, basinRadius = 3.25) => {
       const key = 'fountainWater:' + impactRadius.toFixed(2) + ':' + basinRadius.toFixed(2);
       if (extraMatCache.has(key)) return extraMatCache.get(key);
-      const MatWaterCtor = THREE.MeshPhysicalMaterial || THREE.MeshStandardMaterial;
+      const MatWaterCtor = THREE.MeshPhysicalNodeMaterial || THREE.MeshStandardNodeMaterial || THREE.MeshPhysicalMaterial || THREE.MeshStandardMaterial;
       const m = new MatWaterCtor(Object.assign({
         color: '#2a8fa6',
         roughness: 0.05,
@@ -2074,78 +2065,59 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
         opacity: 0.88,
         depthWrite: false,
         side: THREE.DoubleSide
-      }, THREE.MeshPhysicalMaterial ? { clearcoat: 1.0, clearcoatRoughness: 0.04, reflectivity: 0.9 } : {}));
-      if (THREE.ShaderChunk) {
-        m.customProgramCacheKey = () => 'fountain-water-v2'; // los radios van en uniforms: un solo programa
-        m.onBeforeCompile = shader => {
-          shader.uniforms.uTime = waterU.uTime;
-          shader.uniforms.tNorm = { value: waterNormTex };
-          shader.uniforms.tAguaDet = { value: waterDetTex };
-          shader.uniforms.uCielo = waterU.uCielo;
-          shader.uniforms.uImpactR = { value: impactRadius };
-          shader.uniforms.uBasinR = { value: basinRadius };
-          shader.vertexShader = shader.vertexShader
-            .replace('#include <common>', '#include <common>\nvarying vec2 vFntLocal;\nvarying vec3 vFntWorld;')
-            .replace('#include <begin_vertex>', '#include <begin_vertex>\nvFntLocal = position.xz;\nvFntWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-          shader.fragmentShader = shader.fragmentShader
-            .replace('#include <common>', `#include <common>
-              varying vec2 vFntLocal;
-              varying vec3 vFntWorld;
-              uniform float uTime;
-              uniform sampler2D tNorm;
-              uniform sampler2D tAguaDet;
-              uniform vec3 uCielo;
-              uniform float uImpactR;
-              uniform float uBasinR;`)
-            .replace('#include <color_fragment>', `#include <color_fragment>
-              {
-                vec2 p = vFntLocal;
-                float r = length(p);
-                float rNorm = clamp(r / max(0.3, uBasinR), 0.0, 1.0);
-                // Ondas concéntricas desde la columna central y los 4 puntos de impacto de chorros
-                float wCol = sin(r * 16.0 - uTime * 5.2) * exp(-r * 0.55);
-                float ripImp = 0.0;
-                float foamImp = 0.0;
-                for (int k = 0; k < 4; k++) {
-                  float a = float(k) * 1.5707963;
-                  vec2 cImp = vec2(cos(a), sin(a)) * uImpactR;
-                  float d = length(p - cImp);
-                  ripImp += sin(d * 24.0 - uTime * 7.8) * exp(-d * 2.1);
-                  float ringA = exp(-pow((d - 0.14 - 0.06 * sin(uTime * 5.0 + float(k))), 2.0) * 28.0);
-                  float ringB = exp(-pow((d - 0.34 - 0.05 * cos(uTime * 4.2 - float(k))), 2.0) * 18.0) * 0.55;
-                  foamImp += (ringA + ringB);
-                }
-                // Normales duales animadas sobre el espejo de agua
-                vec2 n1 = texture2D(tNorm, p * 0.42 + vec2(uTime * 0.07, -uTime * 0.05)).rg * 2.0 - 1.0;
-                vec2 n2 = texture2D(tNorm, p * 0.85 + vec2(-uTime * 0.06, uTime * 0.09)).rg * 2.0 - 1.0;
-                vec2 nComb = (n1 + n2 * 0.7) * 0.5 + normalize(p + vec2(0.0001)) * (wCol * 0.18 + ripImp * 0.14);
-                // Cáusticas submarinas luminosas danzando en la pila
-                vec3 caustA = texture2D(tAguaDet, p * 0.52 + nComb * 0.09 + vec2(uTime * 0.045, uTime * 0.03)).rgb;
-                vec3 caustB = texture2D(tAguaDet, p * 0.78 - nComb * 0.07 - vec2(uTime * 0.035, -uTime * 0.05)).rgb;
-                float caust = pow(clamp(dot(caustA * caustB, vec3(0.45, 0.55, 0.45)) * 2.35, 0.0, 1.0), 1.45);
-                // Absorción por profundidad: turquesa cristalino en el borde, aguamarina profunda en el centro
-                vec3 colBorde = vec3(0.38, 0.76, 0.79);
-                vec3 colHondo = vec3(0.07, 0.33, 0.44);
-                vec3 col = mix(colHondo, colBorde, smoothstep(0.18, 0.96, rNorm));
-                col += vec3(0.16, 0.34, 0.36) * caust * (0.65 + 0.35 * (1.0 - rNorm));
-                col *= 0.94 + 0.18 * dot(nComb, vec2(0.65, 0.76));
-                // Espuma fina aireada en impactos, columna central y borde de piedra
-                float foamCol = exp(-pow(max(0.0, r - 0.55), 2.0) * 14.0) * 0.42;
-                float foamEdge = smoothstep(0.87, 0.99, rNorm) * 0.32;
-                float espuma = clamp(foamImp * 0.78 + foamCol + foamEdge, 0.0, 0.94);
-                col = mix(col, vec3(0.94, 0.98, 1.0), espuma);
-                // Reflejo Fresnel del cielo + destellos especulares del sol en crestas
-                vec3 V = normalize(cameraPosition - vFntWorld);
-                vec3 N = normalize(vec3(nComb.x * 0.28, 1.0, nComb.y * 0.28));
-                float fres = 0.06 + 0.94 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.6);
-                col = mix(col, uCielo * 1.08, clamp(fres * 0.72 * (1.0 - espuma * 0.6), 0.0, 0.82));
-                vec3 Lsun = normalize(vec3(0.45, 0.82, 0.35));
-                float spec = pow(max(dot(reflect(-Lsun, N), V), 0.0), 96.0);
-                col += vec3(1.0, 0.97, 0.90) * spec * 1.35;
-                diffuseColor.rgb = col;
-                diffuseColor.a = clamp(mix(0.86, 0.66, smoothstep(0.55, 0.98, rNorm)) + espuma * 0.28 + fres * 0.16, 0.62, 0.97);
-              }`);
-        };
+      }, (THREE.MeshPhysicalNodeMaterial || THREE.MeshPhysicalMaterial) ? { clearcoat: 1.0, clearcoatRoughness: 0.04, reflectivity: 0.9 } : {}));
+      if (THREE.TSL && m.isNodeMaterial) {
+        const TSL = THREE.TSL;
+        const uTimeF = waterU.uTime.isNode ? waterU.uTime : TSL.uniform(waterU.uTime.value || 0).onFrameUpdate(() => waterU.uTime.value || 0);
+        const tNormF = TSL.texture(waterNormTex);
+        const tDetF = TSL.texture(waterDetTex);
+        const uCieloF = waterU.uCielo.isNode ? waterU.uCielo : TSL.uniform(waterU.uCielo.value).onFrameUpdate(() => waterU.uCielo.value);
+        const uImpactR = TSL.uniform(impactRadius);
+        const uBasinR = TSL.uniform(basinRadius);
+        const vFntLocal = TSL.varying(TSL.positionLocal.xz, 'vFntLocal');
+        const resFnt = TSL.Fn(() => {
+          const p = vFntLocal;
+          const r = TSL.length(p);
+          const rNorm = TSL.clamp(r.div(TSL.max(0.3, uBasinR)), 0.0, 1.0);
+          const wCol = TSL.sin(r.mul(16.0).sub(uTimeF.mul(5.2))).mul(TSL.exp(r.mul(-0.55)));
+          const ripImp = TSL.float(0.0).toVar();
+          const foamImp = TSL.float(0.0).toVar();
+          for (let k = 0; k < 4; k++) {
+            const a = k * 1.5707963;
+            const cImp = TSL.vec2(Math.cos(a), Math.sin(a)).mul(uImpactR);
+            const d = TSL.length(p.sub(cImp));
+            ripImp.addAssign(TSL.sin(d.mul(24.0).sub(uTimeF.mul(7.8))).mul(TSL.exp(d.mul(-2.1))));
+            const rA = d.sub(0.14).sub(TSL.sin(uTimeF.mul(5.0).add(k)).mul(0.06));
+            const rB = d.sub(0.34).sub(TSL.cos(uTimeF.mul(4.2).sub(k)).mul(0.05));
+            foamImp.addAssign(TSL.exp(rA.mul(rA).mul(-28.0)).add(TSL.exp(rB.mul(rB).mul(-18.0)).mul(0.55)));
+          }
+          const n1 = tNormF.sample(p.mul(0.42).add(TSL.vec2(uTimeF.mul(0.07), uTimeF.mul(-0.05)))).rg.mul(2.0).sub(1.0);
+          const n2 = tNormF.sample(p.mul(0.85).add(TSL.vec2(uTimeF.mul(-0.06), uTimeF.mul(0.09)))).rg.mul(2.0).sub(1.0);
+          const nComb = n1.add(n2.mul(0.7)).mul(0.5).add(TSL.normalize(p.add(TSL.vec2(0.0001))).mul(wCol.mul(0.18).add(ripImp.mul(0.14))));
+          const caustA = tDetF.sample(p.mul(0.52).add(nComb.mul(0.09)).add(TSL.vec2(uTimeF.mul(0.045), uTimeF.mul(0.03)))).rgb;
+          const caustB = tDetF.sample(p.mul(0.78).sub(nComb.mul(0.07)).sub(TSL.vec2(uTimeF.mul(0.035), uTimeF.mul(-0.05)))).rgb;
+          const caust = TSL.pow(TSL.clamp(TSL.dot(caustA.mul(caustB), TSL.vec3(0.45, 0.55, 0.45)).mul(2.35), 0.0, 1.0), 1.45);
+          const col = TSL.mix(TSL.vec3(0.07, 0.33, 0.44), TSL.vec3(0.38, 0.76, 0.79), TSL.smoothstep(0.18, 0.96, rNorm)).toVar();
+          col.addAssign(TSL.vec3(0.16, 0.34, 0.36).mul(caust).mul(TSL.float(0.65).add(TSL.float(1.0).sub(rNorm).mul(0.35))));
+          col.mulAssign(TSL.float(0.94).add(TSL.dot(nComb, TSL.vec2(0.65, 0.76)).mul(0.18)));
+          const mr = TSL.max(0.0, r.sub(0.55));
+          const foamCol = TSL.exp(mr.mul(mr).mul(-14.0)).mul(0.42);
+          const foamEdge = TSL.smoothstep(0.87, 0.99, rNorm).mul(0.32);
+          const espuma = TSL.clamp(foamImp.mul(0.78).add(foamCol).add(foamEdge), 0.0, 0.94);
+          col.assign(TSL.mix(col, TSL.vec3(0.94, 0.98, 1.0), espuma));
+          const V = TSL.normalize(TSL.cameraPosition.sub(TSL.positionWorld));
+          const N = TSL.normalize(TSL.vec3(nComb.x.mul(0.28), 1.0, nComb.y.mul(0.28)));
+          const fres = TSL.float(0.06).add(TSL.pow(TSL.float(1.0).sub(TSL.clamp(TSL.dot(N, V), 0.0, 1.0)), 3.6).mul(0.94));
+          col.assign(TSL.mix(col, uCieloF.mul(1.08), TSL.clamp(fres.mul(0.72).mul(TSL.float(1.0).sub(espuma.mul(0.6))), 0.0, 0.82)));
+          const Lsun = TSL.normalize(TSL.vec3(0.45, 0.82, 0.35));
+          const spec = TSL.pow(TSL.max(TSL.dot(TSL.reflect(Lsun.negate(), N), V), 0.0), 96.0);
+          col.addAssign(TSL.vec3(1.0, 0.97, 0.90).mul(spec).mul(1.35));
+          const alfa = TSL.clamp(TSL.mix(0.86, 0.66, TSL.smoothstep(0.55, 0.98, rNorm)).add(espuma.mul(0.28)).add(fres.mul(0.16)), 0.62, 0.97);
+          return TSL.vec4(col, alfa);
+        })();
+        m.colorNode = resFnt.rgb;
+        m.opacityNode = resFnt.a;
+        m.userData = Object.assign(m.userData || {}, { tslTipo: 'fountain-water-v2' });
       }
       extraMatCache.set(key, m);
       return m;
@@ -2155,94 +2127,67 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
     const createFountainStreamMaterial = () => {
       const key = 'fountainStream';
       if (extraMatCache.has(key)) return extraMatCache.get(key);
-      const m = new THREE.ShaderMaterial({
-        uniforms: THREE.UniformsUtils.merge([
-          THREE.UniformsLib.fog,
-          { uTime: waterU.uTime }
-        ]),
+      const MatBasic = THREE.MeshBasicNodeMaterial || THREE.MeshBasicMaterial;
+      const m = new MatBasic({
         transparent: true,
         depthWrite: false,
         side: THREE.FrontSide,
-        fog: true,
-        vertexShader: /* glsl */`
-          uniform float uTime;
-          varying vec2 vStUv;
-          varying vec3 vWorldPos;
-          varying vec3 vWorldNorm;
-          #include <common>
-          #include <fog_pars_vertex>
-          void main() {
-            vStUv = uv;
-            float ondul = sin(uv.x * 24.0 - uTime * 15.0 + uv.y * 6.2831853) * 0.0035 * smoothstep(0.0, 0.25, uv.x);
-            vec3 transformed = position + normal * ondul;
-            vec4 wp = modelMatrix * vec4(transformed, 1.0);
-            vWorldPos = wp.xyz;
-            vWorldNorm = normalize(mat3(modelMatrix) * normal);
-            vec4 mvPosition = viewMatrix * wp;
-            gl_Position = projectionMatrix * mvPosition;
-            #include <fog_vertex>
-          }`,
-        fragmentShader: /* glsl */`
-          uniform float uTime;
-          varying vec2 vStUv;
-          varying vec3 vWorldPos;
-          varying vec3 vWorldNorm;
-          #include <common>
-          #include <fog_pars_fragment>
-          float hashW(vec2 p) {
-            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-          }
-          float noiseW(vec2 p) {
-            vec2 i = floor(p), f = fract(p);
-            f = f * f * (3.0 - 2.0 * f);
-            return mix(
-              mix(hashW(i), hashW(i + vec2(1.0, 0.0)), f.x),
-              mix(hashW(i + vec2(0.0, 1.0)), hashW(i + vec2(1.0, 1.0)), f.x),
-              f.y
-            );
-          }
-          void main() {
-            float u = vStUv.x;
-            float ang = vStUv.y * 6.2831853;
-            vec2 anillo = vec2(cos(ang), sin(ang));
-            float uFlujo = u * (0.85 + 0.35 * u);
-
-            float v1 = noiseW(vec2(anillo.x * 2.4 + anillo.y * 1.9, uFlujo * 7.5 - uTime * 5.8));
-            float v2 = noiseW(vec2(anillo.y * 4.2 - anillo.x * 2.8, uFlujo * 14.0 - uTime * 9.6));
-            float v3 = noiseW(vec2(anillo.x * 6.5 + anillo.y * 5.2, uFlujo * 22.0 - uTime * 13.8));
-            float vetas = smoothstep(0.36, 0.84, v1 * 0.52 + v2 * 0.33 + v3 * 0.15);
-            float filamentos = smoothstep(0.56, 0.90, v2 * 0.60 + v3 * 0.40);
-            float espumaImpacto = smoothstep(0.60, 0.99, u) * (0.45 + 0.55 * v2);
-
-            vec3 N = normalize(vWorldNorm);
-            vec3 V = normalize(cameraPosition - vWorldPos);
-            float ndv = clamp(abs(dot(N, V)), 0.0, 1.0);
-            float bordeSuave = smoothstep(0.07, 0.60, ndv);
-            float fres = pow(1.0 - ndv, 2.5) * smoothstep(0.04, 0.36, ndv);
-
-            vec3 Npert = normalize(N + vec3((v2 - 0.5) * 0.32, (v1 - 0.5) * 0.24, (v3 - 0.5) * 0.32));
-            vec3 L = normalize(vec3(0.45, 0.82, 0.35));
-            vec3 H = normalize(L + V);
-            float spec = pow(max(dot(Npert, H), 0.0), 54.0) * (0.85 + 0.45 * filamentos);
-
-            vec3 colAgua = mix(vec3(0.70, 0.88, 0.94), vec3(0.84, 0.95, 0.99), fres * 0.65);
-            float mezclaEspuma = clamp(vetas * 0.64 + filamentos * 0.36 + espumaImpacto * 0.52, 0.0, 1.0);
-            vec3 col = mix(colAgua, vec3(0.97, 0.99, 1.0), mezclaEspuma);
-            col += vec3(1.0, 0.99, 0.95) * (spec * 0.95 + fres * 0.22);
-
-            float extremos = smoothstep(0.0, 0.07, u) * smoothstep(1.0, 0.93, u);
-            float alfaBase = 0.13 + vetas * 0.30 + filamentos * 0.16 + espumaImpacto * 0.16 + fres * 0.14 + spec * 0.22;
-            float alfa = clamp(alfaBase * bordeSuave * extremos, 0.0, 0.70);
-            if (alfa < 0.01) discard;
-
-            gl_FragColor = vec4(col, alfa);
-            #include <tonemapping_fragment>
-            #include <colorspace_fragment>
-            #include <fog_fragment>
-          }`
+        fog: true
       });
-      m.uniforms.uTime = waterU.uTime;
-      m.customProgramCacheKey = () => 'fountain-stream-v2';
+      if (THREE.TSL && m.isNodeMaterial) {
+        const TSL = THREE.TSL;
+        const uTimeS = waterU.uTime.isNode ? waterU.uTime : TSL.uniform(waterU.uTime.value || 0).onFrameUpdate(() => waterU.uTime.value || 0);
+        const hashW = p => TSL.fract(TSL.sin(TSL.dot(p, TSL.vec2(127.1, 311.7))).mul(43758.5453123));
+        const noiseW = TSL.Fn(([p]) => {
+          const i = TSL.floor(p), f = TSL.fract(p);
+          const u = f.mul(f).mul(TSL.float(3.0).sub(f.mul(2.0)));
+          return TSL.mix(
+            TSL.mix(hashW(i), hashW(i.add(TSL.vec2(1.0, 0.0))), u.x),
+            TSL.mix(hashW(i.add(TSL.vec2(0.0, 1.0))), hashW(i.add(TSL.vec2(1.0, 1.0))), u.x),
+            u.y
+          );
+        });
+        m.positionNode = TSL.Fn(() => {
+          const vUv = TSL.uv();
+          const ondul = TSL.sin(vUv.x.mul(24.0).sub(uTimeS.mul(15.0)).add(vUv.y.mul(6.2831853))).mul(0.0035).mul(TSL.smoothstep(0.0, 0.25, vUv.x));
+          return TSL.positionLocal.add(TSL.normalLocal.mul(ondul));
+        })();
+        const resSt = TSL.Fn(() => {
+          const vStUv = TSL.uv();
+          const u = vStUv.x;
+          const ang = vStUv.y.mul(6.2831853);
+          const anillo = TSL.vec2(TSL.cos(ang), TSL.sin(ang));
+          const uFlujo = u.mul(TSL.float(0.85).add(u.mul(0.35)));
+          const v1 = noiseW(TSL.vec2(anillo.x.mul(2.4).add(anillo.y.mul(1.9)), uFlujo.mul(7.5).sub(uTimeS.mul(5.8))));
+          const v2 = noiseW(TSL.vec2(anillo.y.mul(4.2).sub(anillo.x.mul(2.8)), uFlujo.mul(14.0).sub(uTimeS.mul(9.6))));
+          const v3 = noiseW(TSL.vec2(anillo.x.mul(6.5).add(anillo.y.mul(5.2)), uFlujo.mul(22.0).sub(uTimeS.mul(13.8))));
+          const vetas = TSL.smoothstep(0.36, 0.84, v1.mul(0.52).add(v2.mul(0.33)).add(v3.mul(0.15)));
+          const filamentos = TSL.smoothstep(0.56, 0.90, v2.mul(0.60).add(v3.mul(0.40)));
+          const espumaImpacto = TSL.smoothstep(0.60, 0.99, u).mul(TSL.float(0.45).add(v2.mul(0.55)));
+          const N = TSL.normalize(TSL.normalWorldGeometry);
+          const V = TSL.normalize(TSL.cameraPosition.sub(TSL.positionWorld));
+          const ndv = TSL.clamp(TSL.abs(TSL.dot(N, V)), 0.0, 1.0);
+          const bordeSuave = TSL.smoothstep(0.07, 0.60, ndv);
+          const fres = TSL.pow(TSL.float(1.0).sub(ndv), 2.5).mul(TSL.smoothstep(0.04, 0.36, ndv));
+          const Npert = TSL.normalize(N.add(TSL.vec3(v2.sub(0.5).mul(0.32), v1.sub(0.5).mul(0.24), v3.sub(0.5).mul(0.32))));
+          const L = TSL.normalize(TSL.vec3(0.45, 0.82, 0.35));
+          const H = TSL.normalize(L.add(V));
+          const spec = TSL.pow(TSL.max(TSL.dot(Npert, H), 0.0), 54.0).mul(TSL.float(0.85).add(filamentos.mul(0.45)));
+          const colAgua = TSL.mix(TSL.vec3(0.70, 0.88, 0.94), TSL.vec3(0.84, 0.95, 0.99), fres.mul(0.65));
+          const mezclaEspuma = TSL.clamp(vetas.mul(0.64).add(filamentos.mul(0.36)).add(espumaImpacto.mul(0.52)), 0.0, 1.0);
+          const col = TSL.mix(colAgua, TSL.vec3(0.97, 0.99, 1.0), mezclaEspuma)
+            .add(TSL.vec3(1.0, 0.99, 0.95).mul(spec.mul(0.95).add(fres.mul(0.22))));
+          const extremos = TSL.smoothstep(0.0, 0.07, u).mul(TSL.smoothstep(1.0, 0.93, u));
+          const alfaBase = TSL.float(0.13).add(vetas.mul(0.30)).add(filamentos.mul(0.16)).add(espumaImpacto.mul(0.16)).add(fres.mul(0.14)).add(spec.mul(0.22));
+          const alfa = TSL.clamp(alfaBase.mul(bordeSuave).mul(extremos), 0.0, 0.70);
+          TSL.If(alfa.lessThan(0.01), () => { TSL.Discard(); });
+          return TSL.vec4(col, alfa);
+        })();
+        m.colorNode = resSt.rgb;
+        m.opacityNode = resSt.a;
+        m.uniforms = { uTime: uTimeS };
+        m.userData = Object.assign(m.userData || {}, { tslTipo: 'fountain-stream-v2' });
+      }
       extraMatCache.set(key, m);
       return m;
     };
@@ -5208,50 +5153,43 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
         terrainGeom.setAttribute('aHumedad', new THREE.BufferAttribute(tHum, 1));
         terrainGeom.computeVertexNormals();
 
-        const MatTerrainPbr = THREE.MeshPhysicalMaterial || THREE.MeshStandardMaterial;
+        const MatTerrainPbr = THREE.MeshPhysicalNodeMaterial || THREE.MeshStandardNodeMaterial || THREE.MeshPhysicalMaterial || THREE.MeshStandardMaterial;
         const terrainMat = new MatTerrainPbr(Object.assign({
           vertexColors: true,
           roughness: 0.90,
           metalness: 0.02
-        }, THREE.MeshPhysicalMaterial ? { clearcoat: 0.9, clearcoatRoughness: 0.10 } : {}));
-        if (typeof terrainMat.onBeforeCompile === 'function') {
-          terrainMat.onBeforeCompile = (shader) => {
-            shader.vertexShader = shader.vertexShader
-              .replace('#include <common>', '#include <common>\nattribute float aHumedad;\nvarying float vHumedadV;\nvarying vec3 vVWorld;')
-              .replace('#include <begin_vertex>', '#include <begin_vertex>\nvHumedadV = aHumedad;\nvVWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-            shader.fragmentShader = shader.fragmentShader
-              .replace('#include <common>', [
-                '#include <common>',
-                'varying float vHumedadV;',
-                'varying vec3 vVWorld;',
-                'float vHash2(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }',
-                'float vNoise2(vec2 p) { vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f); return mix(mix(vHash2(i), vHash2(i + vec2(1.0, 0.0)), u.x), mix(vHash2(i + vec2(0.0, 1.0)), vHash2(i + vec2(1.0, 1.0)), u.x), u.y); }'
-              ].join('\n'))
-              .replace('#include <color_fragment>', [
-                '#include <color_fragment>',
-                'float vN1 = vNoise2(vVWorld.xz * 0.45);',
-                'float vN2 = vNoise2(vVWorld.xz * 0.19 + 4.3);',
-                'float humV = clamp(vHumedadV, 0.0, 1.0);',
-                'float charcoV = smoothstep(0.58, 0.86, humV * 0.80 + vN2 * 0.34);',
-                'float microVarV = 0.91 + 0.16 * vN1;',
-                'diffuseColor.rgb *= mix(microVarV, 0.72, clamp(humV * 0.62 + charcoV * 0.38, 0.0, 1.0));'
-              ].join('\n'))
-              .replace('#include <roughnessmap_fragment>', [
-                '#include <roughnessmap_fragment>',
-                'roughnessFactor = mix(roughnessFactor, mix(0.30, 0.10, charcoV), clamp(humV * 0.55 + charcoV * 0.88, 0.0, 1.0));'
-              ].join('\n'))
-              .replace('#include <normal_fragment_maps>', [
-                '#include <normal_fragment_maps>',
-                'normal = normalize(mix(normal, nonPerturbedNormal, charcoV * 0.82));'
-              ].join('\n'))
-              .replace('#include <lights_physical_fragment>', [
-                '#include <lights_physical_fragment>',
-                '#ifdef USE_CLEARCOAT',
-                'material.clearcoat = clamp(charcoV * 0.90 + humV * 0.22, 0.0, 0.90);',
-                'material.clearcoatRoughness = clamp(mix(0.34, 0.08, charcoV), 0.0525, 1.0);',
-                '#endif'
-              ].join('\n'));
+        }, (THREE.MeshPhysicalNodeMaterial || THREE.MeshPhysicalMaterial) ? { clearcoat: 0.9, clearcoatRoughness: 0.10 } : {}));
+        if (THREE.TSL && terrainMat.isNodeMaterial) {
+          const TSL = THREE.TSL;
+          const vHash2 = p => {
+            const p1 = TSL.fract(p.mul(TSL.vec2(123.34, 456.21)));
+            const p2 = p1.add(TSL.dot(p1, p1.add(45.32)));
+            return TSL.fract(p2.x.mul(p2.y));
           };
+          const vNoise2 = TSL.Fn(([p]) => {
+            const i = TSL.floor(p), f = TSL.fract(p);
+            const u = f.mul(f).mul(TSL.float(3.0).sub(f.mul(2.0)));
+            return TSL.mix(
+              TSL.mix(vHash2(i), vHash2(i.add(TSL.vec2(1.0, 0.0))), u.x),
+              TSL.mix(vHash2(i.add(TSL.vec2(0.0, 1.0))), vHash2(i.add(TSL.vec2(1.0, 1.0))), u.x),
+              u.y
+            );
+          });
+          const vHum = TSL.varying(TSL.attribute('aHumedad', 'float'), 'vHumedadV');
+          const vW = TSL.positionWorld;
+          const vN1 = vNoise2(vW.xz.mul(0.45));
+          const vN2 = vNoise2(vW.xz.mul(0.19).add(4.3));
+          const humV = TSL.clamp(vHum, 0.0, 1.0);
+          const charcoV = TSL.smoothstep(0.58, 0.86, humV.mul(0.80).add(vN2.mul(0.34)));
+          const microVarV = TSL.float(0.91).add(vN1.mul(0.16));
+          terrainMat.colorNode = TSL.materialColor.rgb.mul(TSL.mix(microVarV, 0.72, TSL.clamp(humV.mul(0.62).add(charcoV.mul(0.38)), 0.0, 1.0)));
+          terrainMat.roughnessNode = TSL.mix(TSL.materialRoughness, TSL.mix(0.30, 0.10, charcoV), TSL.clamp(humV.mul(0.55).add(charcoV.mul(0.88)), 0.0, 1.0));
+          terrainMat.normalNode = TSL.normalize(TSL.mix(TSL.normalView, TSL.normalViewGeometry, charcoV.mul(0.82)));
+          if ('clearcoatNode' in terrainMat) {
+            terrainMat.clearcoatNode = TSL.clamp(charcoV.mul(0.90).add(humV.mul(0.22)), 0.0, 0.90);
+            terrainMat.clearcoatRoughnessNode = TSL.clamp(TSL.mix(0.34, 0.08, charcoV), 0.0525, 1.0);
+          }
+          terrainMat.userData = Object.assign(terrainMat.userData || {}, { tslTipo: 'village-terrain-wet' });
         }
         const terrainMesh = new THREE.Mesh(terrainGeom, terrainMat);
         terrainMesh.receiveShadow = true;
@@ -5872,33 +5810,51 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
               sizeRel: (isCrown ? 0.85 : isMid ? 0.72 : 1.05) * (0.78 + prD.next() * 0.48)
             });
           }
-          const dGeo = new THREE.BufferGeometry();
-          dGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-          dGeo.setAttribute('aEscala', new THREE.BufferAttribute(scaleArr, 1));
-          dGeo.setAttribute('aAlfa', new THREE.BufferAttribute(alphaArr, 1));
-          const dMat = new THREE.PointsMaterial({
-            color: '#eef8fc', size: 0.46, map: dropletTex,
-            transparent: true, opacity: 0.34, depthWrite: false, sizeAttenuation: true
-          });
-          dMat.customProgramCacheKey = () => 'village-fountain-mist-v1';
-          dMat.onBeforeCompile = sh => {
-            sh.vertexShader = 'attribute float aEscala;\nattribute float aAlfa;\nvarying float vAlfa;\n' + sh.vertexShader
-              .replace('gl_PointSize = size;', 'gl_PointSize = size * aEscala;\n\tvAlfa = aAlfa;');
-            sh.fragmentShader = 'varying float vAlfa;\n' + sh.fragmentShader
-              .replace('#include <map_particle_fragment>', `#include <map_particle_fragment>
-                {
-                  vec2 dp = gl_PointCoord - 0.5;
-                  float rr = length(dp) * 2.0;
-                  float soft = pow(max(0.0, 1.0 - rr), 1.85) * smoothstep(1.0, 0.22, rr);
-                  diffuseColor.a *= soft * vAlfa;
-                }`);
-          };
-          const dPts = new THREE.Points(dGeo, dMat);
+          let dGeo, dPts;
+          if (THREE.TSL && THREE.SpriteNodeMaterial && THREE.InstancedBufferGeometry) {
+            dGeo = new THREE.InstancedBufferGeometry();
+            dGeo.setAttribute('position', new THREE.Float32BufferAttribute([-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0], 3));
+            dGeo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+            dGeo.setIndex([0, 1, 2, 0, 2, 3]);
+            dGeo.instanceCount = nDrops;
+            dGeo.setAttribute('aPos', new THREE.InstancedBufferAttribute(posArr, 3));
+            dGeo.setAttribute('aEscala', new THREE.InstancedBufferAttribute(scaleArr, 1));
+            dGeo.setAttribute('aAlfa', new THREE.InstancedBufferAttribute(alphaArr, 1));
+            const TSL = THREE.TSL;
+            const dMat = new THREE.SpriteNodeMaterial({
+              color: '#eef8fc', map: dropletTex,
+              transparent: true, opacity: 0.34, depthWrite: false, sizeAttenuation: true
+            });
+            dMat.positionNode = TSL.attribute('aPos', 'vec3');
+            dMat.scaleNode = TSL.attribute('aEscala', 'float').mul(0.46);
+            const vAlfa = TSL.varying(TSL.attribute('aAlfa', 'float'), 'vDropAlfa');
+            const tDrop = TSL.texture(dropletTex);
+            dMat.opacityNode = TSL.Fn(() => {
+              const dp = TSL.uv().sub(0.5);
+              const rr = TSL.length(dp).mul(2.0);
+              const soft = TSL.pow(TSL.max(0.0, TSL.float(1.0).sub(rr)), 1.85).mul(TSL.smoothstep(1.0, 0.22, rr));
+              return tDrop.sample(TSL.uv()).a.mul(0.34).mul(soft).mul(vAlfa);
+            })();
+            dMat.userData.tslTipo = 'village-fountain-mist-v1';
+            dPts = new THREE.Sprite(dMat);
+            dPts.geometry = dGeo;
+            dPts.count = nDrops;
+          } else {
+            dGeo = new THREE.BufferGeometry();
+            dGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+            dGeo.setAttribute('aEscala', new THREE.BufferAttribute(scaleArr, 1));
+            dGeo.setAttribute('aAlfa', new THREE.BufferAttribute(alphaArr, 1));
+            const dMat = new THREE.PointsMaterial({
+              color: '#eef8fc', size: 0.46, map: dropletTex,
+              transparent: true, opacity: 0.34, depthWrite: false, sizeAttenuation: true
+            });
+            dPts = new THREE.Points(dGeo, dMat);
+          }
           dPts.frustumCulled = false;
           dPts.renderOrder = 3;
           monumentGroup.add(dPts);
           const animDrops = (elapsed) => {
-            const attr = dGeo.attributes.position;
+            const attr = dGeo.attributes.aPos || dGeo.attributes.position;
             const arr = attr.array;
             for (let i = 0; i < nDrops; i++) {
               const m = meta[i];

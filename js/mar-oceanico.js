@@ -1,21 +1,26 @@
-// Mar oceánico: oleaje FFT de Ultra Water (MIT, copia local en js/vendor/ultrawater/) para el agua general del escenario.
-//   - OceanSim (sin cambios): 4 cascadas de olas de 600 / 85 / 12 / 2,1 m, espectro JONSWAP según el viento, espuma por el jacobiano
-//   - malla polar centrada en la cámara (adaptada de OceanSurface.js): anillos que crecen con la distancia, desplazamiento
-//     filtrado por la separación de vértices (textureLod), así no «nada» al mover la cámara
-//   - material: el MeshStandardMaterial del motor (niebla, sombras, CSM, reflejo del cielo) con normales y rugosidad por
-//     píxel sacadas de las pendientes de las 4 cascadas, color por hondura y espuma en crestas y orilla
-//   - las olas se amansan en lo somero (mapa de hondura sacado del terreno) y nunca bajan del fondo
+// Mar oceánico: oleaje FFT de Ultra Water (MIT, copia local en js/vendor/ultrawater/, portado a TSL) para el agua general del escenario.
+//   - OceanSim TSL: 4 cascadas de olas de 600 / 85 / 12 / 2,1 m, espectro JONSWAP según el viento, espuma por el jacobiano
+//   - malla polar centrada en la cámara: anillos que crecen con la distancia, desplazamiento filtrado por nivel de mip
+//   - material MeshStandardNodeMaterial TSL: normales y rugosidad por píxel de las 4 cascadas, color por hondura y espuma en crestas/orilla
 // La física (nadar, flotar, barcos) sigue con el nivel plano del agua: las olas son solo visuales.
-import { GLSL_FONDO, GLSL_OLAS, uniformesFondo, ponerFondo } from './orilla.js';
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, struct, float, vec2, vec3, vec4, uniform, texture, varying,
+  positionGeometry, positionViewDirection, cameraPosition, cameraViewMatrix,
+  normalView, frontFacing,
+  abs, dot, reflect, normalize, length, log2, pow, sqrt,
+  min, max, clamp, mix, smoothstep, step, select,
+  transformNormalToView
+} from 'three/tsl';
+import { soportarFloatRT } from './motor-webgpu.js';
+import { ruido2TSL } from './tsl-ayuda.js';
+import { uniformesFondo, ponerFondo, honduraEnTSL, olasPlayaTSL } from './orilla.js';
 import { OceanSim, defaultOceanParams, N } from './vendor/ultrawater/water/OceanSim.js';
 
-
-// ¿Puede este renderer simular el oleaje? (WebGL2 y render a texturas de coma flotante)
+// ¿Puede este renderer simular el oleaje? (WebGPU o WebGLBackend con render a texturas half-float/float)
 export function marOceanicoDisponible(renderer) {
   try {
-    if (!renderer || !renderer.capabilities || !renderer.capabilities.isWebGL2) return false;
-    return !!(renderer.extensions && renderer.extensions.has('EXT_color_buffer_float'));
+    return soportarFloatRT(renderer);
   } catch (e) { return false; }
 }
 
@@ -48,112 +53,19 @@ function mallaPolar(angular) {
   return g;
 }
 
-// Hondura (nivel del agua − terreno) y amortiguado de las cascadas: el mar de fondo desaparece en lo somero, el picado aguanta
-const GLSL_COMUN = /* glsl */`
-uniform sampler2D uDisp0, uDisp1, uDisp2;
-uniform sampler2D uSlope0, uSlope1, uSlope2, uSlope3;
-uniform vec4 uLongitudes;
-${GLSL_FONDO}uniform vec2 uAmortigua;   // hondura a la que el mar de fondo existe entero, fuerza del picado en lo somero
-vec3 amortiguado(float prof) {
-  float fondo = smoothstep(1.5, uAmortigua.x, prof);
-  float picado = smoothstep(-0.3, 1.5, prof) * mix(uAmortigua.y, 1.0, smoothstep(0.0, 8.0, prof));
+const amortiguadoTSL = (prof, uAmortigua) => {
+  const fondo = smoothstep(1.5, uAmortigua.x, prof);
+  const picado = smoothstep(-0.3, 1.5, prof).mul(mix(uAmortigua.y, 1.0, smoothstep(0.0, 8.0, prof)));
   return vec3(fondo, picado, picado);
-}
-`;
+};
 
-const VERT_CABECERA = GLSL_COMUN + /* glsl */`
-uniform vec2 uMalla;       // escala de la malla (con la altura de la cámara), paso angular
-varying vec2 vXZ;
-varying float vProfO;
-varying float vAlturaO;
-`;
-const VERT_POSICION = /* glsl */`
-  vec2 localO = position.xz;
-  float rO = length(localO);
-  float escO = rO > ${(EXTERIOR * 2).toFixed(1)} ? 1.0 : uMalla.x;
-  vec2 xzO = cameraPosition.xz + localO * escO;
-  float celdaO = max(rO, ${INTERIOR.toFixed(1)}) * uMalla.y * escO;
-  float profO = honduraEn(xzO);
-  vec3 amO = amortiguado(profO);
-  vec3 lodO = log2(celdaO * ${N.toFixed(1)} / uLongitudes.xyz) + 1.0;
-  vec3 dO = textureLod(uDisp0, xzO / uLongitudes.x, max(lodO.x, 0.0)).xyz * amO.x
-          + textureLod(uDisp1, xzO / uLongitudes.y, max(lodO.y, 0.0)).xyz * amO.y
-          + textureLod(uDisp2, xzO / uLongitudes.z, max(lodO.z, 0.0)).xyz * amO.z;
-  vec3 transformed = vec3(xzO.x + dO.x, dO.y, xzO.y + dO.z);
-  // el agua no baja del fondo: un seno sobre una barra solo adelgaza la lámina
-  transformed.y = max(transformed.y, min(-profO + 0.04, 0.0));
-  vXZ = xzO; vProfO = profO; vAlturaO = dO.y;
-`;
-
-const FRAG_CABECERA = GLSL_COMUN + GLSL_OLAS + /* glsl */`
-uniform vec3 uSomero, uHondo, uDirSol, uColorSol;
-uniform float uTiempoMar;
-uniform vec4 uEspuma;      // umbral del jacobiano, escala, brillo, ancho de la espuma de orilla (m)
-varying vec2 vXZ;
-varying float vProfO;
-varying float vAlturaO;
-float ruidoMar(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-  float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453), b = fract(sin(dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
-  float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453), d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y); }
-`;
-// pendientes (y su varianza, de los mips) de las 4 cascadas, espuma y color por hondura
-const FRAG_COLOR = /* glsl */`
-  vec3 amF = amortiguado(vProfO);
-  vec4 s0 = texture(uSlope0, vXZ / uLongitudes.x) * amF.x;
-  vec4 s1 = texture(uSlope1, vXZ / uLongitudes.y) * amF.y;
-  vec4 s2 = texture(uSlope2, vXZ / uLongitudes.z) * amF.z;
-  vec4 s3 = texture(uSlope3, vXZ / uLongitudes.w) * amF.z;
-  s0.zw *= amF.x; s1.zw *= amF.y; s2.zw *= amF.z; s3.zw *= amF.z;
-  vec2 pendO = s0.xy + s1.xy + s2.xy + s3.xy;
-  vec2 varO = max(s0.zw - s0.xy * s0.xy, 0.0) + max(s1.zw - s1.xy * s1.xy, 0.0)
-            + max(s2.zw - s2.xy * s2.xy, 0.0) + max(s3.zw - s3.xy * s3.xy, 0.0);
-  vec3 nMundoO = normalize(vec3(-pendO.x, 1.0, -pendO.y));
-  float t0 = texture(uDisp0, vXZ / uLongitudes.x).w, t1 = texture(uDisp1, vXZ / uLongitudes.y).w, t2 = texture(uDisp2, vXZ / uLongitudes.z).w;
-  float jacO = mix(1.0, t0, amF.x) + mix(1.0, t1, amF.y) + mix(1.0, t2, amF.z) - 2.0;
-  float espumaO = clamp((uEspuma.x - jacO) * uEspuma.y, 0.0, 1.0);
-  // orilla: olas que rompen y corren hacia la arena (js/orilla.js) y una franja fina en el filo del agua
-  float profP = honduraEn(vXZ);
-  vec2 playaO = olasPlaya(vXZ, profP, uTiempoMar);
-  float bandaO = 1.0 - smoothstep(0.0, uEspuma.w * (0.15 + 0.3 * ruidoMar(vXZ * 0.15 + 3.1)), vProfO);
-  float hiloO = smoothstep(0.4, 0.75, ruidoMar(vXZ * 1.7 + vec2(uTiempoMar * 0.25, -uTiempoMar * 0.18)));
-  espumaO = max(max(espumaO, playaO.x), bandaO * hiloO * 0.6 * step(-0.2, vProfO));
-  {
-    float hO = max(vProfO, 0.0);
-    diffuseColor.rgb = mix(uSomero, uHondo, smoothstep(0.0, 6.0, hO));
-    diffuseColor.rgb *= mix(1.0, 0.6, smoothstep(6.0, 40.0, hO));
-    diffuseColor.rgb += uSomero * 0.22 * playaO.y;
-    diffuseColor.a = mix(0.32, 0.96, smoothstep(0.0, 3.0, hO));
-    // las crestas, más claras (la luz atraviesa la ola)
-    diffuseColor.rgb += uSomero * 0.35 * smoothstep(0.0, 1.5, vAlturaO) * amF.x;
-    float textura = smoothstep(0.25, 0.7, ruidoMar(vXZ * 1.7 + pendO * 3.0));
-    float cubre = espumaO * mix(0.55, 1.0, textura);
-    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.92, 0.95, 0.96) * uEspuma.z, cubre);
-    diffuseColor.a = max(diffuseColor.a, cubre);
-    diffuseColor.a *= smoothstep(-0.3, 0.02, vProfO);
-  }
-`;
-const FRAG_RUGOSIDAD = /* glsl */`
-  roughnessFactor = clamp(sqrt(roughnessFactor * roughnessFactor + (varO.x + varO.y) * 1.6), 0.02, 0.6);
-  roughnessFactor = mix(roughnessFactor, 0.75, clamp(espumaO, 0.0, 1.0));
-`;
-const FRAG_NORMAL = /* glsl */`
-  normal = normalize((viewMatrix * vec4(nMundoO, 0.0)).xyz);
-  #ifdef DOUBLE_SIDED
-    normal *= faceDirection;
-  #endif
-`;
-const FRAG_DESTELLO = /* glsl */`
-  {
-    vec3 V = normalize(vViewPosition), L = normalize(mat3(viewMatrix) * uDirSol);
-    float rs = max(dot(reflect(-L, normal), V), 0.0), arriba = step(0.0, uDirSol.y);
-    float sinEspuma = 1.0 - clamp(espumaO, 0.0, 1.0);
-    totalEmissiveRadiance += uColorSol * pow(rs, 600.0) * 4.0 * arriba * sinEspuma;
-    float bajo = 1.0 - smoothstep(0.08, 0.45, uDirSol.y);
-    float fres = pow(1.0 - max(dot(normal, V), 0.0), 3.0);
-    totalEmissiveRadiance += uColorSol * vec3(1.0, 0.82, 0.6) * pow(rs, 8.0) * mix(0.2, 1.0, fres) * 0.5 * bajo * arriba * sinEspuma;
-  }
-`;
+const MarFragOut = struct({
+  col: 'vec3',
+  alfa: 'float',
+  rough: 'float',
+  nMundo: 'vec3',
+  espuma: 'float',
+});
 
 // Intensidad del mar a partir del viento del ambiente (0–1): calma 0 → 2 m/s, 0,35 → 8,3 m/s, 1 → 20 m/s
 export function vientoMar(oceano, ambiente) {
@@ -171,38 +83,125 @@ export class MarOceanico {
     this.params.fetchKm = 60;
     this.sim = new OceanSim(renderer, this.params);
     const lon = new THREE.Vector4(...this.sim.lengths);
+    const tiempoRef = opts.tiempo || { value: 0 };
+    const uTiempoNode = tiempoRef.isNode
+      ? tiempoRef
+      : uniform(tiempoRef.value || 0).onFrameUpdate(() => tiempoRef.value || 0);
+
+    const fondo = uniformesFondo();
     this.u = {
-      uDisp0: { value: null }, uDisp1: { value: null }, uDisp2: { value: null },
-      uSlope0: { value: null }, uSlope1: { value: null }, uSlope2: { value: null }, uSlope3: { value: null },
-      uLongitudes: { value: lon },
-      ...uniformesFondo(),
-      uAmortigua: { value: new THREE.Vector2(22, 0.55) },
-      uMalla: { value: new THREE.Vector2(1, (2 * Math.PI) / 256) },
-      uSomero: { value: new THREE.Color(opts.colorSomero || '#3f8f8a') },
-      uHondo: { value: new THREE.Color(opts.colorHondo || '#0b2e3d') },
-      uDirSol: { value: new THREE.Vector3(0.3, 0.8, 0.3) }, uColorSol: { value: new THREE.Color('#fff4e0') },
-      uTiempoMar: opts.tiempo || { value: 0 },
-      uEspuma: { value: new THREE.Vector4(0.05, 1.3, 1.0, 0.9) }
+      uDisp0: texture(this.sim.displacement[0]),
+      uDisp1: texture(this.sim.displacement[1]),
+      uDisp2: texture(this.sim.displacement[2]),
+      uSlope0: texture(this.sim.slope[0]),
+      uSlope1: texture(this.sim.slope[1]),
+      uSlope2: texture(this.sim.slope[2]),
+      uSlope3: texture(this.sim.slope[3]),
+      uLongitudes: uniform(lon),
+      ...fondo,
+      uAmortigua: uniform(new THREE.Vector2(22, 0.55)),
+      uMalla: uniform(new THREE.Vector2(1, (2 * Math.PI) / 256)),
+      uSomero: uniform(new THREE.Color(opts.colorSomero || '#3f8f8a')),
+      uHondo: uniform(new THREE.Color(opts.colorHondo || '#0b2e3d')),
+      uDirSol: uniform(new THREE.Vector3(0.3, 0.8, 0.3)),
+      uColorSol: uniform(new THREE.Color('#fff4e0')),
+      uTiempoMar: tiempoRef,
+      uEspuma: uniform(new THREE.Vector4(0.05, 1.3, 1.0, 0.9))
     };
-    const m = new THREE.MeshStandardMaterial({
+    const u = this.u;
+
+    const m = new THREE.MeshStandardNodeMaterial({
       color: '#ffffff', roughness: 0.03, metalness: 0, transparent: true, depthWrite: false,
       side: THREE.DoubleSide, envMapIntensity: 0.32
     });
-    const u = this.u;
     m.userData.u = u;
     m.userData.marOceanico = true;
-    m.onBeforeCompile = sh => {
-      Object.assign(sh.uniforms, u);
-      sh.vertexShader = VERT_CABECERA + sh.vertexShader
-        .replace('#include <beginnormal_vertex>', 'vec3 objectNormal = vec3(0.0, 1.0, 0.0);\n#ifdef USE_TANGENT\nvec3 objectTangent = vec3(1.0, 0.0, 0.0);\n#endif')
-        .replace('#include <begin_vertex>', VERT_POSICION);
-      sh.fragmentShader = FRAG_CABECERA + sh.fragmentShader
-        .replace('#include <color_fragment>', '#include <color_fragment>\n' + FRAG_COLOR)
-        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n' + FRAG_RUGOSIDAD)
-        .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' + FRAG_NORMAL)
-        .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n' + FRAG_DESTELLO);
-    };
-    m.customProgramCacheKey = () => 'mar-oceanico-v2';
+    m.userData.tslTipo = 'mar-oceanico';
+
+    const vertData = Fn(() => {
+      const localO = positionGeometry.xz;
+      const rO = length(localO);
+      const escO = rO.greaterThan(EXTERIOR * 2).select(float(1.0), u.uMalla.x);
+      const xzO = cameraPosition.xz.add(localO.mul(escO));
+      const celdaO = max(rO, float(INTERIOR)).mul(u.uMalla.y).mul(escO);
+      const profO = honduraEnTSL(xzO, u.uFondo, u.uFondoRect, u.uFondoFuera);
+      const amO = amortiguadoTSL(profO, u.uAmortigua);
+      const lodO = log2(max(celdaO.mul(N).div(u.uLongitudes.xyz), vec3(1e-5))).add(1.0);
+      const d0 = u.uDisp0.sample(xzO.div(u.uLongitudes.x)).level(max(lodO.x, 0.0)).xyz.mul(amO.x);
+      const d1 = u.uDisp1.sample(xzO.div(u.uLongitudes.y)).level(max(lodO.y, 0.0)).xyz.mul(amO.y);
+      const d2 = u.uDisp2.sample(xzO.div(u.uLongitudes.z)).level(max(lodO.z, 0.0)).xyz.mul(amO.z);
+      const dO = d0.add(d1).add(d2);
+      const yFinal = max(dO.y, min(profO.negate().add(0.04), 0.0));
+      return vec4(xzO.x.add(dO.x), yFinal, xzO.y.add(dO.z), profO);
+    })();
+
+    const vData = varying(vertData, 'vMarData');
+    const vAlturaO = varying(vertData.y, 'vMarAltura');
+    m.positionNode = vertData.xyz;
+
+    const fragMar = Fn(() => {
+      const vXZ = vData.xz;
+      const vProfO = vData.w;
+      const amF = amortiguadoTSL(vProfO, u.uAmortigua);
+      const s0 = u.uSlope0.sample(vXZ.div(u.uLongitudes.x)).mul(amF.x);
+      const s1 = u.uSlope1.sample(vXZ.div(u.uLongitudes.y)).mul(amF.y);
+      const s2 = u.uSlope2.sample(vXZ.div(u.uLongitudes.z)).mul(amF.z);
+      const s3 = u.uSlope3.sample(vXZ.div(u.uLongitudes.w)).mul(amF.z);
+      const pendO = s0.xy.add(s1.xy).add(s2.xy).add(s3.xy);
+      const varO = max(s0.zw.sub(s0.xy.mul(s0.xy)), vec2(0.0))
+        .add(max(s1.zw.sub(s1.xy.mul(s1.xy)), vec2(0.0)))
+        .add(max(s2.zw.sub(s2.xy.mul(s2.xy)), vec2(0.0)))
+        .add(max(s3.zw.sub(s3.xy.mul(s3.xy)), vec2(0.0)));
+      const nMundoO = normalize(vec3(pendO.x.negate(), 1.0, pendO.y.negate()));
+
+      const t0 = u.uDisp0.sample(vXZ.div(u.uLongitudes.x)).w;
+      const t1 = u.uDisp1.sample(vXZ.div(u.uLongitudes.y)).w;
+      const t2 = u.uDisp2.sample(vXZ.div(u.uLongitudes.z)).w;
+      const jacO = mix(1.0, t0, amF.x).add(mix(1.0, t1, amF.y)).add(mix(1.0, t2, amF.z)).sub(2.0);
+      const espumaCresta = clamp(u.uEspuma.x.sub(jacO).mul(u.uEspuma.y), 0.0, 1.0);
+
+      const profP = honduraEnTSL(vXZ, u.uFondo, u.uFondoRect, u.uFondoFuera);
+      const playaO = olasPlayaTSL(vXZ, profP, uTiempoNode, u.uFondo, u.uFondoRect, u.uFondoFuera);
+      const bandaO = float(1.0).sub(smoothstep(0.0, u.uEspuma.w.mul(float(0.15).add(ruido2TSL(vXZ.mul(0.15).add(3.1)).mul(0.3))), vProfO));
+      const hiloO = smoothstep(0.4, 0.75, ruido2TSL(vXZ.mul(1.7).add(vec2(uTiempoNode.mul(0.25), uTiempoNode.mul(-0.18)))));
+      const espumaO = max(max(espumaCresta, playaO.x), bandaO.mul(hiloO).mul(0.6).mul(step(-0.2, vProfO)));
+
+      const hO = max(vProfO, 0.0);
+      const rgb = mix(u.uSomero, u.uHondo, smoothstep(0.0, 6.0, hO)).toVar();
+      rgb.mulAssign(mix(1.0, 0.6, smoothstep(6.0, 40.0, hO)));
+      rgb.addAssign(u.uSomero.mul(0.22).mul(playaO.y));
+      rgb.addAssign(u.uSomero.mul(0.35).mul(smoothstep(0.0, 1.5, vAlturaO)).mul(amF.x));
+      const texturaE = smoothstep(0.25, 0.7, ruido2TSL(vXZ.mul(1.7).add(pendO.mul(3.0))));
+      const cubre = espumaO.mul(mix(0.55, 1.0, texturaE));
+      rgb.assign(mix(rgb, vec3(0.92, 0.95, 0.96).mul(u.uEspuma.z), cubre));
+
+      const alfa = mix(0.32, 0.96, smoothstep(0.0, 3.0, hO)).toVar();
+      alfa.assign(max(alfa, cubre));
+      alfa.mulAssign(smoothstep(-0.3, 0.02, vProfO));
+
+      const rBase = clamp(sqrt(float(0.03 * 0.03).add(varO.x.add(varO.y).mul(1.6))), 0.02, 0.6);
+      const rough = mix(rBase, 0.75, clamp(espumaO, 0.0, 1.0));
+      return MarFragOut(rgb, alfa, rough, nMundoO, espumaO);
+    })();
+
+    m.colorNode = fragMar.get('col');
+    m.opacityNode = fragMar.get('alfa');
+    m.roughnessNode = fragMar.get('rough');
+    m.normalNode = transformNormalToView(fragMar.get('nMundo')).mul(select(frontFacing, float(1.0), float(-1.0)));
+    m.emissiveNode = Fn(() => {
+      const V = normalize(positionViewDirection);
+      const L = normalize(cameraViewMatrix.toMat3().mul(u.uDirSol));
+      const Nv = normalView;
+      const rs = max(dot(reflect(L.negate(), Nv), V), 0.0);
+      const arriba = step(0.0, u.uDirSol.y);
+      const sinEspuma = float(1.0).sub(clamp(fragMar.get('espuma'), 0.0, 1.0));
+      const destello = u.uColorSol.mul(pow(rs, 600.0)).mul(4.0).mul(arriba).mul(sinEspuma);
+      const bajo = float(1.0).sub(smoothstep(0.08, 0.45, u.uDirSol.y));
+      const fres = pow(float(1.0).sub(max(dot(Nv, V), 0.0)), 3.0);
+      const halo = u.uColorSol.mul(vec3(1.0, 0.82, 0.6)).mul(pow(rs, 8.0)).mul(mix(0.2, 1.0, fres)).mul(0.5).mul(bajo).mul(arriba).mul(sinEspuma);
+      return destello.add(halo);
+    })();
+
     this.material = m;
     this.mallas = [mallaPolar(256), mallaPolar(128)];
     this.mesh = new THREE.Mesh(this.mallas[0], m);
@@ -252,7 +251,6 @@ export class MarOceanico {
     if (camara) {
       const alto = Math.abs(camara.position.y - this.mesh.position.y);
       u.uMalla.value.x = Math.max(1, alto / 2);
-      // malla de media densidad con la cámara alta (con histéresis para no alternar en el umbral)
       const gruesa = +(alto > 60 * (this.mesh.geometry === this.mallas[1] ? 0.85 : 1.15));
       this.mesh.geometry = this.mallas[gruesa];
       u.uMalla.value.y = (2 * Math.PI) / (256 >> gruesa);

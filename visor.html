@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Visor de Escenarios</title>
-  <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}</script>
+  <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js","three/webgpu":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js","three/tsl":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}</script>
   <link rel="stylesheet" href="css/app.css">
   <link rel="stylesheet" href="css/visor.css">
 </head>
@@ -52,7 +52,7 @@
     <div class="campo" title="Limita o ajusta la nitidez del render (devicePixelRatio) independientemente del perfil."><label>Resolución (Pixel ratio)</label><select id="sel-pixel-ratio"><option value="auto" selected>Auto (según perfil)</option><option value="0.75">0.75× (máx. rendimiento)</option><option value="1">1× (estándar)</option><option value="1.25">1.25× (nítido ligero)</option><option value="1.5">1.5× (alto)</option><option value="2">2× (Retina / máx. 2)</option><option value="nativo">Nativo (sin tope)</option></select></div>
     <div class="campo" title="Ajusta automáticamente el perfil si los FPS bajan de 28 o superan 55."><label>Auto-ajuste por FPS</label><input type="checkbox" id="chk-autofps"></div>
     <div class="campo" title="3 cascadas direccionales con texel snapping para nitidez de cerca y cobertura de hasta 900 m."><label>Sombras en cascada (CSM)</label><input type="checkbox" id="chk-csm" checked></div>
-    <div class="campo" title="UnrealBloomPass sutil en agua, horizonte y farolas."><label>Bloom cinematográfico</label><input type="checkbox" id="chk-bloom" checked></div>
+    <div class="campo" title="Bloom sutil (RenderPipeline TSL) en agua, horizonte y farolas."><label>Bloom cinematográfico</label><input type="checkbox" id="chk-bloom" checked></div>
     <div class="campo" title="Oclusión ambiental en espacio de pantalla (esquinas y cavidades)."><label>Oclusión ambiental (SSAO)</label><input type="checkbox" id="chk-ssao"></div>
     <div class="campo"><label>Pack PBR 2K (bioma)</label><select id="sel-pack-pbr"></select></div>
     <div class="botones" style="margin-top:4px"><button id="btn-limpiar-pbr" title="Vaciar caché IndexedDB de mapas PBR">🧹 Vaciar caché PBR</button></div>

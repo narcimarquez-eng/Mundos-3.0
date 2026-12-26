@@ -1,11 +1,19 @@
-// Agua: riachuelos, mar y lagos. Lo que la hace parecer agua y no una lámina:
-//   - refleja el cielo (mapa de entorno sacado del propio cielo, con Fresnel: más reflejo cuanto más rasante se mira)
+// Agua: riachuelos, mar y lagos (materiales TSL para WebGPU / WebGLBackend).
+//   - refleja el cielo (mapa de entorno sacado del propio cielo con SkyMesh + PMREMGenerator, con Fresnel)
 //   - color según la hondura: clara y transparente en la orilla, oscura en el centro (atributo aProf por vértice)
 //   - espuma en la orilla y ondas de dos capas de normales que se mueven a distinta velocidad (y río abajo)
-//   - brillos del sol (rugosidad muy baja)
-import * as THREE from 'three';
-import { GLSL_FONDO, GLSL_OLAS, uniformesFondo } from './orilla.js';
-import { Sky } from 'three/addons/objects/Sky.js';
+//   - brillos del sol (rugosidad muy baja + destello especular)
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, float, vec2, vec3, vec4, mat2, uniform, texture, varying,
+  attribute, positionLocal, positionWorld, positionViewDirection,
+  normalView, TBNViewMatrix, cameraViewMatrix, uv,
+  abs, dot, reflect, normalize, max, min, clamp, mix, smoothstep, step, pow,
+  transformNormalToView
+} from 'three/tsl';
+import { ruido2TSL } from './tsl-ayuda.js';
+import { uniformesFondo, honduraEnTSL, vaivenOrillaTSL, olasPlayaTSL } from './orilla.js';
+import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
 
 const E = window.Escenario;
 const rutaMundos = r => (typeof r === 'string' && r && !/^([a-z][a-z0-9+.-]*:|\/)/i.test(r) ? (globalThis.MUNDOS_BASE || '') : '') + r; // MUNDOS_BASE: carpeta de esta copia (p. ej. 'vendor/mundos/')
@@ -18,124 +26,173 @@ function texNormales() {
   return normales;
 }
 
-const MAPA_N = THREE.ShaderChunk.normal_fragment_maps.replace(
-  'vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;',
-  `vec3 n1 = texture2D( normalMap, vNormalMapUv + uFlujo * uTiempoAgua * 0.11 ).xyz * 2.0 - 1.0;
-   vec3 n2 = texture2D( normalMap, vNormalMapUv * 2.7 + vec2(0.37, 0.11) + uFlujo.yx * uTiempoAgua * 0.05 + uFlujo * uTiempoAgua * 0.21 ).xyz * 2.0 - 1.0;
-   float turbRap = 1.0 + clamp(vRapido, 0.0, 1.5) * 1.45;
-   vec3 mapN = normalize( vec3( (n1.xy + n2.xy * 0.65) * turbRap, max(0.15, n1.z * n2.z) ) );`);
+// Convierte un objeto { value } plano en un UniformNode reactivo que se sincroniza cada frame
+function nodoTiempo(ref) {
+  if (ref && ref.isNode) return ref;
+  const obj = ref || { value: 0 };
+  return uniform(obj.value || 0).onFrameUpdate(() => obj.value || 0);
+}
 
-// Los atributos aTinte y aUnion solo los llevan los ríos (js/uniones-agua.js); en las demás mallas faltan y uUnion los deja a cero (opts.union)
-// opts: { colorSomero, colorHondo, flujo: [x, y] (dirección de las ondas en uv; los ríos, río abajo) }
+// Los atributos aTinte y aUnion solo los llevan los ríos (js/uniones-agua.js); cuando opts.union es falso no se leen
+// para evitar enlazar buffers inexistentes en WebGPU.
 let FONDO_VACIO = null;
-const GLSL_OLAS_VERT = 'uniform float uPlaya, uTiempoAgua;\nvarying float vVaiven;\n' + GLSL_OLAS.slice(0, GLSL_OLAS.indexOf('// x: espuma')); // solo el vaivén
 export function materialAgua(opts) {
   opts = opts || {};
-  const m = new THREE.MeshStandardMaterial({
-    color: '#ffffff', roughness: 0.04, metalness: 0.0, transparent: true, depthWrite: false,
-    normalMap: texNormales(), normalScale: new THREE.Vector2(0.4, 0.4), envMapIntensity: 0.32
-  });
-  const u = {
-    uTiempoAgua: opts.tiempo || { value: 0 },
-    uFlujo: { value: new THREE.Vector2(...(opts.flujo || [0.6, -0.8])) },
-    uSomero: { value: new THREE.Color(opts.colorSomero || '#6fa7a0') },
-    uHondo: { value: new THREE.Color(opts.colorHondo || '#123c4a') },
-    uUnion: { value: opts.union ? 1 : 0 },
-    uPlaya: { value: opts.playa ? 1 : 0 }, ...(opts.playa || (FONDO_VACIO = FONDO_VACIO || uniformesFondo())), // el mar: hondura por píxel y olas en la orilla (js/orilla.js)
-    uHondura: { value: opts.hondura || 2.0 }, // metros a partir de los cuales el agua ya es «honda»
-    uDirSol: { value: new THREE.Vector3(0.3, 0.8, 0.3) }, uColorSol: { value: new THREE.Color('#fff4e0') } // la escena los pone con la hora
-  };
-  m.userData.u = u;
   const baja = opts.calidad === 'baja';
-  m.onBeforeCompile = sh => {
-    Object.assign(sh.uniforms, u);
-    if (!baja) sh.defines = Object.assign({}, sh.defines, { AGUA_DETALLE: 1 });
-    sh.vertexShader = GLSL_OLAS_VERT + 'uniform float uUnion;\nattribute float aProf;\nattribute float aOrilla;\nattribute float aRapido;\nattribute vec3 aTinte;\nattribute vec2 aUnion;\nvarying vec3 vTinte;\nvarying vec2 vUnion;\nvarying float vProf;\nvarying float vOrilla;\nvarying float vRapido;\nvarying vec3 vPosAgua;\n' + sh.vertexShader
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\n vProf = aProf; vOrilla = aOrilla; vRapido = aRapido; vTinte = aTinte; vUnion = aUnion * uUnion;\n vVaiven = 0.0;\n if (uPlaya > 0.5) { vVaiven = vaivenOrilla((modelMatrix * vec4(position, 1.0)).xz, uTiempoAgua); transformed.y += vVaiven; }')
-      .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\n vPosAgua = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-    sh.fragmentShader = `uniform float uTiempoAgua; uniform vec2 uFlujo; uniform vec3 uSomero; uniform vec3 uHondo; uniform float uHondura;
-      uniform vec3 uDirSol, uColorSol;
-      varying float vProf; varying float vOrilla; varying float vRapido; varying vec3 vPosAgua; varying vec3 vTinte; varying vec2 vUnion; varying float vVaiven; uniform float uPlaya, uUnion;
-      ${GLSL_FONDO}
-      ${GLSL_OLAS}
-      float ruidoAgua(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-        float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453), b = fract(sin(dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
-        float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453), d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
-        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y); }
-    ` + sh.fragmentShader
-      .replace('#include <color_fragment>', `#include <color_fragment>
-        {
-          float prof = uPlaya > 0.5 ? honduraEn(vPosAgua.xz) + vVaiven : vProf; // el mar la lee por píxel: su malla es basta
-          float h = max(prof, 0.0);
-          float fondo = smoothstep(0.0, uHondura, h);
-          // vUnion: x, cuánto se desvanece la cinta de un río; y, cuánto toma el color (vTinte) del agua que lo recibe
-          diffuseColor.rgb = mix(mix(uSomero, vec3(0.075, 0.25, 0.22), vUnion.y), mix(uHondo, vTinte, vUnion.y), fondo);
-          // lo muy hondo, aún más oscuro (la luz se apaga con la profundidad)
-          diffuseColor.rgb *= mix(1.0, 0.55, smoothstep(uHondura, uHondura * 4.0, h));
-          diffuseColor.a = mix(0.45, 0.93, smoothstep(0.0, uHondura * 0.5, h));
-          if (uPlaya > 0.5) diffuseColor.a = mix(0.06, 0.93, smoothstep(0.0, uHondura * 0.5, h)); // en la arena, una lámina transparente
-          // espuma fina y translúcida: hilos (las crestas de un ruido que se mueve con el agua) que se rompen a trozos
-          vec2 q = vPosAgua.xz * 1.9 + uFlujo * uTiempoAgua * 0.5;
-          float hilo = 1.0 - smoothstep(0.0, 0.07, abs(ruidoAgua(q) - 0.5));
-          hilo *= smoothstep(0.35, 0.7, ruidoAgua(vPosAgua.xz * 0.9 - uFlujo * uTiempoAgua * 0.35)); // se rompe
-          // en el filo de la orilla (los primeros centímetros de hondura)
-          float banda = 1.0 - smoothstep(0.0, 0.1, h);
-          #ifdef AGUA_DETALLE
-          // franja de 0,3–1 m junto a la orilla, los pilares y las piedras (vOrilla: metros hasta tierra seca); nada más allá de 1,5 m
-          float ancho = 0.3 + 0.7 * ruidoAgua(vPosAgua.xz * 0.6 + 7.3);
-          banda = max(banda, (1.0 - smoothstep(ancho * 0.5, ancho, vOrilla)) * step(vOrilla, 1.5));
-          hilo = max(hilo, 0.35 * (1.0 - smoothstep(0.0, 0.25, vOrilla))); // pegado a la piedra, una línea casi continua
-          #endif
-          float esp = banda * hilo;
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.88, 0.92, 0.92), esp * 0.45);
-          diffuseColor.a = max(diffuseColor.a, esp * 0.5);
-          #ifdef AGUA_DETALLE
-          if (uPlaya > 0.5) {
-            vec2 ola = olasPlaya(vPosAgua.xz, prof, uTiempoAgua);
-            diffuseColor.rgb += uSomero * 0.3 * ola.y; // el lomo de la ola deja pasar la luz
-            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.93, 0.95, 0.94), ola.x * 0.92);
-            diffuseColor.a = max(diffuseColor.a, ola.x * 0.95);
-          }
-          #endif
-          // Rápidos, espuma turbulenta y remolinos alrededor de rocas sumergidas/emergentes (vRapido > 0)
-          float rap = clamp(vRapido, 0.0, 1.35);
-          if (rap > 0.01) {
-            // En un río el dibujo va en metros a lo ancho y a lo largo (sus uv) y se estira río abajo: hilos y estelas, no manchas.
-            // Con poca fuerza solo asoman los hilos más marcados; con mucha se juntan, siempre con huecos de agua entre ellos
-            vec2 m = uUnion > 0.5 ? vNormalMapUv * 5.0 : vPosAgua.xz * 0.8;
-            float baja = uUnion > 0.5 ? uTiempoAgua * 1.5 : uTiempoAgua * 0.25;
-            float largo = uUnion > 0.5 ? 0.34 : 1.2;
-            m.x += (ruidoAgua(vec2(m.x * 0.5, m.y * 0.4 - baja * 0.3)) - 0.5) * 1.5; // los hilos serpentean
-            float nA = ruidoAgua(vec2(m.x * 1.7, (m.y - baja) * largo));
-            float nB = ruidoAgua(vec2(m.x * 4.1 + 5.0, (m.y - baja * 1.25) * largo * 2.1));
-            float nC = ruidoAgua(vec2(m.x * 9.0, (m.y - baja * 1.4) * largo * 6.0));
-            float campo = nA * 0.46 + nB * 0.34 + nC * 0.20;
-            float umbral = mix(0.74, 0.47, clamp(rap / 1.1, 0.0, 1.0));
-            float espumaRap = smoothstep(umbral, umbral + 0.17, campo);
-            // agua batida: burbujas bajo la superficie, más clara y verdosa
-            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.25, 0.42, 0.40), clamp(rap * 0.42, 0.0, 0.45));
-            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.94, 0.93), espumaRap * 0.86);
-            diffuseColor.a = max(diffuseColor.a, clamp(0.5 * min(rap * 3.0, 1.0) + espumaRap * 0.45, 0.0, 0.95));
-          }
-          diffuseColor.a *= smoothstep(-0.3, 0.02, prof); // donde la malla queda fuera del agua (hondura negativa), desaparece
-          diffuseColor.a *= 1.0 - clamp(vUnion.x, 0.0, 1.0);
-        }`)
-      .replace('#include <normal_fragment_maps>', MAPA_N)
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        #ifdef AGUA_DETALLE
-        {
-          // destello del sol: reflejo muy concentrado de su dirección (dorado a la hora dorada, con su color)
-          vec3 V = normalize(vViewPosition), L = normalize(mat3(viewMatrix) * uDirSol); // V: hacia la cámara
-          float rs = max(dot(reflect(-L, normal), V), 0.0), arriba = step(0.0, uDirSol.y);
-          totalEmissiveRadiance += uColorSol * pow(rs, 320.0) * 3.5 * arriba;
-          // a contraluz con el sol bajo, el agua refleja el cielo cálido que rodea al sol (más cuanto más rasante)
-          float fres = pow(1.0 - max(dot(normal, V), 0.0), 3.0);
-          float bajo = 1.0 - smoothstep(0.08, 0.45, uDirSol.y);
-          totalEmissiveRadiance += uColorSol * vec3(1.0, 0.82, 0.6) * pow(rs, 6.0) * mix(0.25, 1.0, fres) * 0.55 * bajo * arriba;
-        }
-        #endif`);
+  const conUnion = !!opts.union;
+  const texN = texNormales();
+  const tNormales = texture(texN);
+  const tiempoRef = opts.tiempo || { value: 0 };
+  const uTiempoNode = nodoTiempo(tiempoRef);
+  const uFlujo = uniform(new THREE.Vector2(...(opts.flujo || [0.6, -0.8])));
+  const uSomero = uniform(new THREE.Color(opts.colorSomero || '#6fa7a0'));
+  const uHondo = uniform(new THREE.Color(opts.colorHondo || '#123c4a'));
+  const uUnion = uniform(conUnion ? 1 : 0);
+  const uPlaya = uniform(opts.playa ? 1 : 0);
+  const fondo = opts.playa || (FONDO_VACIO = FONDO_VACIO || uniformesFondo());
+  const uHondura = uniform(opts.hondura || 2.0);
+  const uDirSol = uniform(new THREE.Vector3(0.3, 0.8, 0.3));
+  const uColorSol = uniform(new THREE.Color('#fff4e0'));
+  const uNormalScale = uniform(new THREE.Vector2(0.4, 0.4));
+
+  const u = {
+    uTiempoAgua: tiempoRef.isNode ? tiempoRef : tiempoRef,
+    uFlujo,
+    uSomero,
+    uHondo,
+    uUnion,
+    uPlaya,
+    ...fondo,
+    uHondura,
+    uDirSol,
+    uColorSol
   };
-  m.customProgramCacheKey = () => 'agua-v8' + (baja ? 'b' : '');
+
+  const m = new THREE.MeshStandardNodeMaterial({
+    color: '#ffffff', roughness: 0.04, metalness: 0.0, transparent: true, depthWrite: false,
+    normalScale: new THREE.Vector2(0.4, 0.4), envMapIntensity: 0.32
+  });
+  m.userData.u = u;
+  m.userData.tslTipo = 'agua';
+
+  const aProf = attribute('aProf', 'float');
+  const aOrilla = attribute('aOrilla', 'float');
+  const aRapido = attribute('aRapido', 'float');
+  const vProf = varying(aProf, 'vAguaProf');
+  const vOrilla = varying(aOrilla, 'vAguaOrilla');
+  const vRapido = varying(aRapido, 'vAguaRapido');
+  const vTinte = conUnion ? varying(attribute('aTinte', 'vec3'), 'vAguaTinte') : vec3(0.0);
+  const vUnion = conUnion ? varying(attribute('aUnion', 'vec2').mul(uUnion), 'vAguaUnion') : vec2(0.0);
+  const vVaiven = varying(
+    uPlaya.greaterThan(0.5).select(vaivenOrillaTSL(positionWorld.xz, uTiempoNode), float(0.0)),
+    'vAguaVaiven'
+  );
+  const vPosAgua = varying(positionWorld, 'vPosAgua');
+  const vUvAgua = varying(uv(), 'vUvAgua');
+
+  m.positionNode = Fn(() => {
+    const pos = positionLocal.toVar();
+    If(uPlaya.greaterThan(0.5), () => {
+      pos.y.addAssign(vaivenOrillaTSL(positionWorld.xz, uTiempoNode));
+    });
+    return pos;
+  })();
+
+  const evaluarAgua = () => {
+    const prof = uPlaya.greaterThan(0.5).select(
+      honduraEnTSL(vPosAgua.xz, fondo.uFondo, fondo.uFondoRect, fondo.uFondoFuera).add(vVaiven),
+      vProf
+    );
+    const h = max(prof, 0.0);
+    const kFondo = smoothstep(0.0, uHondura, h);
+    const cSom = mix(uSomero, vec3(0.075, 0.25, 0.22), vUnion.y);
+    const cHon = mix(uHondo, vTinte, vUnion.y);
+    const rgb = mix(cSom, cHon, kFondo).toVar();
+    rgb.mulAssign(mix(1.0, 0.55, smoothstep(uHondura, uHondura.mul(4.0), h)));
+
+    const alphaBase = uPlaya.greaterThan(0.5).select(
+      mix(0.06, 0.93, smoothstep(0.0, uHondura.mul(0.5), h)),
+      mix(0.45, 0.93, smoothstep(0.0, uHondura.mul(0.5), h))
+    );
+    const a = alphaBase.toVar();
+
+    // Espuma fina y translúcida: hilos que rompen a trozos
+    const q = vPosAgua.xz.mul(1.9).add(uFlujo.mul(uTiempoNode.mul(0.5)));
+    const hilo = float(1.0).sub(smoothstep(0.0, 0.07, abs(ruido2TSL(q).sub(0.5)))).toVar();
+    hilo.mulAssign(smoothstep(0.35, 0.7, ruido2TSL(vPosAgua.xz.mul(0.9).sub(uFlujo.mul(uTiempoNode.mul(0.35))))));
+    const banda = float(1.0).sub(smoothstep(0.0, 0.1, h)).toVar();
+    if (!baja) {
+      const ancho = float(0.3).add(ruido2TSL(vPosAgua.xz.mul(0.6).add(7.3)).mul(0.7));
+      banda.assign(max(banda, float(1.0).sub(smoothstep(ancho.mul(0.5), ancho, vOrilla)).mul(step(vOrilla, 1.5))));
+      hilo.assign(max(hilo, float(0.35).mul(float(1.0).sub(smoothstep(0.0, 0.25, vOrilla)))));
+    }
+    const esp = banda.mul(hilo);
+    rgb.assign(mix(rgb, vec3(0.88, 0.92, 0.92), esp.mul(0.45)));
+    a.assign(max(a, esp.mul(0.5)));
+
+    if (!baja) {
+      If(uPlaya.greaterThan(0.5), () => {
+        const ola = olasPlayaTSL(vPosAgua.xz, prof, uTiempoNode, fondo.uFondo, fondo.uFondoRect, fondo.uFondoFuera);
+        rgb.addAssign(uSomero.mul(0.3).mul(ola.y));
+        rgb.assign(mix(rgb, vec3(0.93, 0.95, 0.94), ola.x.mul(0.92)));
+        a.assign(max(a, ola.x.mul(0.95)));
+      });
+    }
+
+    // Rápidos, espuma turbulenta y remolinos
+    const rap = clamp(vRapido, 0.0, 1.35);
+    If(rap.greaterThan(0.01), () => {
+      const mCoord = uUnion.greaterThan(0.5).select(vUvAgua.mul(5.0), vPosAgua.xz.mul(0.8)).toVar();
+      const bajaT = uUnion.greaterThan(0.5).select(uTiempoNode.mul(1.5), uTiempoNode.mul(0.25));
+      const largo = uUnion.greaterThan(0.5).select(float(0.34), float(1.2));
+      mCoord.x.addAssign(ruido2TSL(vec2(mCoord.x.mul(0.5), mCoord.y.mul(0.4).sub(bajaT.mul(0.3)))).sub(0.5).mul(1.5));
+      const nA = ruido2TSL(vec2(mCoord.x.mul(1.7), mCoord.y.sub(bajaT).mul(largo)));
+      const nB = ruido2TSL(vec2(mCoord.x.mul(4.1).add(5.0), mCoord.y.sub(bajaT.mul(1.25)).mul(largo.mul(2.1))));
+      const nC = ruido2TSL(vec2(mCoord.x.mul(9.0), mCoord.y.sub(bajaT.mul(1.4)).mul(largo.mul(6.0))));
+      const campo = nA.mul(0.46).add(nB.mul(0.34)).add(nC.mul(0.20));
+      const umbral = mix(0.74, 0.47, clamp(rap.div(1.1), 0.0, 1.0));
+      const espumaRap = smoothstep(umbral, umbral.add(0.17), campo);
+      rgb.assign(mix(rgb, vec3(0.25, 0.42, 0.40), clamp(rap.mul(0.42), 0.0, 0.45)));
+      rgb.assign(mix(rgb, vec3(0.90, 0.94, 0.93), espumaRap.mul(0.86)));
+      a.assign(max(a, clamp(min(rap.mul(3.0), 1.0).mul(0.5).add(espumaRap.mul(0.45)), 0.0, 0.95)));
+    });
+
+    a.mulAssign(smoothstep(-0.3, 0.02, prof));
+    a.mulAssign(float(1.0).sub(clamp(vUnion.x, 0.0, 1.0)));
+    return vec4(rgb, a);
+  };
+
+  const aguaRgba = Fn(evaluarAgua)();
+  m.colorNode = aguaRgba.rgb;
+  m.opacityNode = aguaRgba.a;
+
+  m.normalNode = Fn(() => {
+    const n1 = tNormales.sample(vUvAgua.add(uFlujo.mul(uTiempoNode.mul(0.11)))).xyz.mul(2.0).sub(1.0);
+    const n2 = tNormales.sample(
+      vUvAgua.mul(2.7)
+        .add(vec2(0.37, 0.11))
+        .add(uFlujo.yx.mul(uTiempoNode.mul(0.05)))
+        .add(uFlujo.mul(uTiempoNode.mul(0.21)))
+    ).xyz.mul(2.0).sub(1.0);
+    const turbRap = float(1.0).add(clamp(vRapido, 0.0, 1.5).mul(1.45));
+    const mapN = normalize(vec3(n1.xy.add(n2.xy.mul(0.65)).mul(turbRap).mul(uNormalScale), max(0.15, n1.z.mul(n2.z))));
+    return normalize(TBNViewMatrix.mul(mapN));
+  })();
+
+  if (!baja) {
+    m.emissiveNode = Fn(() => {
+      const V = normalize(positionViewDirection);
+      const L = normalize(cameraViewMatrix.toMat3().mul(uDirSol));
+      const N = normalView;
+      const rs = max(dot(reflect(L.negate(), N), V), 0.0);
+      const arriba = step(0.0, uDirSol.y);
+      const destello = uColorSol.mul(pow(rs, 320.0)).mul(3.5).mul(arriba);
+      const fres = pow(float(1.0).sub(max(dot(N, V), 0.0)), 3.0);
+      const bajo = float(1.0).sub(smoothstep(0.08, 0.45, uDirSol.y));
+      const halo = uColorSol.mul(vec3(1.0, 0.82, 0.6)).mul(pow(rs, 6.0)).mul(mix(0.25, 1.0, fres)).mul(0.55).mul(bajo).mul(arriba);
+      return destello.add(halo);
+    })();
+  }
   return m;
 }
 
@@ -164,28 +221,38 @@ export function ponerHondura(geo, esc, nivel, aMundo) {
   return geo;
 }
 
-// Reflejo del cielo: una copia del cielo convertida en mapa de entorno (se rehace al cambiar la hora)
+// Reflejo del cielo: una copia del cielo (SkyMesh WebGPU) convertida en mapa de entorno (se rehace al cambiar la hora)
 export class EntornoAgua {
   constructor(renderer) {
     this.r = renderer;
     this.pmrem = new THREE.PMREMGenerator(renderer);
     this.escena = new THREE.Scene();
-    this.cielo = new Sky(); this.cielo.scale.setScalar(50);
+    this.cielo = new SkyMesh();
+    this.cielo.scale.setScalar(50);
     this.escena.add(this.cielo);
     this.textura = null;
     this.ultima = null;
   }
-  // cieloEscena: el Sky de la escena (se copian sus valores); fondo: color si es de noche
-  // domoCielo (opcional): CieloDinamico o CieloFoto; si se da, los reflejos del agua y el IBL usan ese cielo
+  // cieloEscena: el SkyMesh de la escena (se copian sus valores); fondo: color si es de noche
+  // domoCielo (opcional): CieloDinamico, CieloFoto o CieloIslasPBR; si se da, los reflejos del agua y el IBL usan ese cielo
   actualizar(cieloEscena, fondo, forzar, domoCielo) {
-    const u = this.cielo.material.uniforms, v = cieloEscena.material.uniforms;
+    const v = cieloEscena.material && cieloEscena.material.uniforms ? cieloEscena.material.uniforms : null;
+    const sunSrc = (v && v.sunPosition && v.sunPosition.value) || (cieloEscena.sunPosition && cieloEscena.sunPosition.value) || new THREE.Vector3(0, 1, 0);
     const firmaDomo = domoCielo
       ? 'd:' + (domoCielo.firma || '') + (domoCielo.uniforms && domoCielo.uniforms.uPesos ? domoCielo.uniforms.uPesos.value.toArray().map(x => x.toFixed(2)).join() : '')
       : '';
-    const firma = v.sunPosition.value.toArray().map(x => x.toFixed(2)).join() + (cieloEscena.visible ? 1 : 0) + firmaDomo;
+    const firma = sunSrc.toArray().map(x => x.toFixed(2)).join() + (cieloEscena.visible ? 1 : 0) + firmaDomo;
     if (!forzar && firma === this.ultima) return this.textura;
     this.ultima = firma;
-    for (const k of Object.keys(u)) if (v[k] && v[k].value != null) { if (v[k].value.copy) u[k].value.copy(v[k].value); else u[k].value = v[k].value; }
+    const claves = ['turbidity', 'rayleigh', 'mieCoefficient', 'mieDirectionalG', 'sunPosition', 'up'];
+    for (const k of claves) {
+      const src = (v && v[k]) || cieloEscena[k];
+      const dst = this.cielo[k];
+      if (src && src.value != null && dst && dst.value != null) {
+        if (src.value.copy && dst.value.copy) dst.value.copy(src.value);
+        else dst.value = src.value;
+      }
+    }
     if (domoCielo) {
       if (!this.domo) {
         this.domo = domoCielo.copia();
@@ -211,26 +278,22 @@ export class EntornoAgua {
 // Para el juego es igual que el agua: caer es caer.
 export function materialLava(opts) {
   opts = opts || {};
-  const m = new THREE.MeshStandardMaterial({ color: '#2a0d05', roughness: 0.75, metalness: 0, emissive: new THREE.Color(opts.color || '#ff5a1f'), emissiveIntensity: 1.6,
-    normalMap: texNormales(), normalScale: new THREE.Vector2(0.9, 0.9) });
-  const u = { uTiempoAgua: opts.tiempo || { value: 0 }, uFlujo: { value: new THREE.Vector2(...(opts.flujo || [0.2, -0.3])) } };
-  m.onBeforeCompile = sh => {
-    Object.assign(sh.uniforms, u);
-    sh.vertexShader = 'varying vec3 vPosLava;\n' + sh.vertexShader
-      .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\n vPosLava = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-    sh.fragmentShader = `uniform float uTiempoAgua; uniform vec2 uFlujo; varying vec3 vPosLava;
-      float ruidoLava(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-        float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453), b = fract(sin(dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
-        float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453), d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
-        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y); }
-    ` + sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        {
-          vec2 q = vPosLava.xz * 0.18 + uFlujo * uTiempoAgua * 0.05;
-          float n = ruidoLava(q) * 0.6 + ruidoLava(q * 2.7 + 3.1) * 0.4;
-          totalEmissiveRadiance *= mix(0.25, 1.3, smoothstep(0.35, 0.75, n)); // costra oscura y vetas al rojo
-        }`);
-  };
-  m.customProgramCacheKey = () => 'lava-v1';
+  const colorEmisivo = new THREE.Color(opts.color || '#ff5a1f');
+  const m = new THREE.MeshStandardNodeMaterial({
+    color: '#2a0d05', roughness: 0.75, metalness: 0,
+    emissive: colorEmisivo, emissiveIntensity: 1.6,
+    normalMap: texNormales(), normalScale: new THREE.Vector2(0.9, 0.9)
+  });
+  const uTiempoNode = nodoTiempo(opts.tiempo);
+  const uFlujo = uniform(new THREE.Vector2(...(opts.flujo || [0.2, -0.3])));
+  const uEmisivo = uniform(colorEmisivo.clone().multiplyScalar(1.6));
+  const vPosLava = varying(positionWorld, 'vPosLava');
+  m.emissiveNode = Fn(() => {
+    const q = vPosLava.xz.mul(0.18).add(uFlujo.mul(uTiempoNode.mul(0.05)));
+    const n = ruido2TSL(q).mul(0.6).add(ruido2TSL(q.mul(2.7).add(3.1)).mul(0.4));
+    return uEmisivo.mul(mix(0.25, 1.3, smoothstep(0.35, 0.75, n)));
+  })();
+  m.userData.tslTipo = 'lava';
   return m;
 }
 
@@ -257,95 +320,91 @@ function texHieloNorm() {
 
 export function materialAguaCongelada(opts) {
   opts = opts || {};
-  const m = new THREE.MeshStandardMaterial({
-    color: '#ffffff', roughness: 0.18, metalness: 0.04, transparent: true, depthWrite: false,
-    map: texHielo(), normalMap: texHieloNorm(), normalScale: new THREE.Vector2(0.82, 0.82), envMapIntensity: 0.58
-  });
+  const baja = opts.calidad === 'baja';
   const escarchaVal = opts.escarcha != null && Number.isFinite(Number(opts.escarcha))
     ? THREE.MathUtils.clamp(Number(opts.escarcha), 0, 1)
     : 1.0;
-  const u = {
-    uSomero: { value: new THREE.Color(opts.colorSomero || '#c7e2ee') },
-    uHondo: { value: new THREE.Color(opts.colorHondo || '#2c5d78') },
-    uHondura: { value: opts.hondura || 2.0 },
-    uEscalaHielo: { value: opts.escala || 7.5 },
-    uEscarcha: { value: escarchaVal },
-    uDirSol: { value: new THREE.Vector3(0.3, 0.8, 0.3) },
-    uColorSol: { value: new THREE.Color('#fff4e0') }
-  };
+  const uSomero = uniform(new THREE.Color(opts.colorSomero || '#c7e2ee'));
+  const uHondo = uniform(new THREE.Color(opts.colorHondo || '#2c5d78'));
+  const uHondura = uniform(opts.hondura || 2.0);
+  const uEscalaHielo = uniform(opts.escala || 7.5);
+  const uEscarcha = uniform(escarchaVal);
+  const uDirSol = uniform(new THREE.Vector3(0.3, 0.8, 0.3));
+  const uColorSol = uniform(new THREE.Color('#fff4e0'));
+  const uNormalScale = uniform(new THREE.Vector2(0.82, 0.82));
+
+  const u = { uSomero, uHondo, uHondura, uEscalaHielo, uEscarcha, uDirSol, uColorSol };
+  const tHielo = texture(texHielo());
+  const tHieloN = texture(texHieloNorm());
+
+  const m = new THREE.MeshStandardNodeMaterial({
+    color: '#ffffff', roughness: 0.18, metalness: 0.04, transparent: true, depthWrite: false,
+    normalScale: new THREE.Vector2(0.82, 0.82), envMapIntensity: 0.58
+  });
   m.userData.u = u;
-  const baja = opts.calidad === 'baja';
-  m.onBeforeCompile = sh => {
-    Object.assign(sh.uniforms, u);
-    if (!baja) sh.defines = Object.assign({}, sh.defines, { AGUA_DETALLE: 1 });
-    sh.vertexShader = 'uniform float uUnion;\nattribute float aProf;\nattribute float aOrilla;\nvarying float vProf;\nvarying float vOrilla;\nvarying vec3 vPosHielo;\n' + sh.vertexShader
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\n vProf = aProf; vOrilla = aOrilla;')
-      .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\n vPosHielo = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-    sh.fragmentShader = `uniform vec3 uSomero; uniform vec3 uHondo; uniform float uHondura; uniform float uEscalaHielo; uniform float uEscarcha;
-      uniform vec3 uDirSol, uColorSol;
-      varying float vProf; varying float vOrilla; varying vec3 vPosHielo;
-      float ruidoHielo(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-        float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453), b = fract(sin(dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
-        float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453), d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
-        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y); }
-    ` + sh.fragmentShader
-      .replace('#include <map_fragment>', `
-        {
-          vec2 uvH1 = vPosHielo.xz / uEscalaHielo;
-          mat2 giroH = mat2(0.8, -0.6, 0.6, 0.8);
-          vec2 uvH2 = giroH * (uvH1 * 0.37) + vec2(0.31, 0.19);
-          float mH = smoothstep(0.22, 0.78, ruidoHielo(uvH1 * 0.35 + vec2(3.7, -2.1)));
-          vec3 texH = mix(texture2D(map, uvH1).rgb, texture2D(map, uvH2).rgb, mix(0.22, 0.72, mH));
+  m.userData.tslTipo = 'agua-hielo';
 
-          float h = max(vProf, 0.0);
-          float esc = clamp(uEscarcha, 0.0, 1.0);
-          float fondo = smoothstep(0.0, uHondura, h);
-          // Al bajar uEscarcha, láminas poco hondas mantienen color de hielo glaciar sin blanquearse como nieve
-          float fondoEf = mix(1.0, fondo, 0.35 + 0.65 * esc);
-          vec3 tinteProf = mix(uSomero, uHondo, fondoEf);
-          // Conserva el detalle nítido de grietas/burbujas de la foto y tintura el hielo según profundidad
-          vec3 colHielo = mix(texH, texH * (tinteProf * 1.38 + vec3(0.26)), 0.56);
-          colHielo *= mix(1.04, 0.78, smoothstep(uHondura, uHondura * 4.0, h));
+  const vProf = varying(attribute('aProf', 'float'), 'vHieloProf');
+  const vOrilla = varying(attribute('aOrilla', 'float'), 'vHieloOrilla');
+  const vPosHielo = varying(positionWorld, 'vPosHielo');
+  const giroH = mat2(0.8, -0.6, 0.6, 0.8);
 
-          // Borde helado y escarcha nevada junto a las orillas y rocas emergentes
-          float escarchaRuido = ruidoHielo(vPosHielo.xz * 0.85 + 4.3) * 0.6 + ruidoHielo(vPosHielo.xz * 2.4 - 1.9) * 0.4;
-          float bordeNieve = 1.0 - smoothstep(0.0, 0.18 + escarchaRuido * 0.25, h);
-          #ifdef AGUA_DETALLE
-          float anchoEsc = 0.38 + 0.85 * escarchaRuido;
-          bordeNieve = max(bordeNieve, (1.0 - smoothstep(anchoEsc * 0.35, anchoEsc, vOrilla)) * step(vOrilla, 1.55));
-          #endif
-          float escarchaSuave = smoothstep(0.58, 0.88, escarchaRuido) * 0.22;
-          float fNieve = clamp(bordeNieve * 0.78 + escarchaSuave, 0.0, 0.88) * esc;
-          colHielo = mix(colHielo, vec3(0.90, 0.94, 0.98), fNieve);
+  const hieloRgba = Fn(() => {
+    const uvH1 = vPosHielo.xz.div(uEscalaHielo);
+    const uvH2 = giroH.mul(uvH1.mul(0.37)).add(vec2(0.31, 0.19));
+    const mH = smoothstep(0.22, 0.78, ruido2TSL(uvH1.mul(0.35).add(vec2(3.7, -2.1))));
+    const texH = mix(tHielo.sample(uvH1).rgb, tHielo.sample(uvH2).rgb, mix(0.22, 0.72, mH));
 
-          diffuseColor.rgb *= colHielo;
-          diffuseColor.a = mix(0.84, 0.97, smoothstep(0.0, uHondura * 0.45, h));
-          diffuseColor.a = max(diffuseColor.a, fNieve * 0.94);
-          diffuseColor.a *= smoothstep(-0.3, 0.02, vProf);
-        }`)
-      .replace('#include <normal_fragment_maps>', `
-        {
-          vec2 uvH1 = vPosHielo.xz / uEscalaHielo;
-          mat2 giroH = mat2(0.8, -0.6, 0.6, 0.8);
-          vec2 uvH2 = giroH * (uvH1 * 0.37) + vec2(0.31, 0.19);
-          vec3 nh1 = texture2D(normalMap, uvH1).xyz * 2.0 - 1.0;
-          vec3 nh2 = texture2D(normalMap, uvH2).xyz * 2.0 - 1.0;
-          vec3 mapN = normalize(vec3((nh1.xy * 0.72 + nh2.xy * 0.45) * normalScale, max(0.25, nh1.z * nh2.z)));
-          vec3 wNormH = normalize(vec3(mapN.x, max(0.35, mapN.z), mapN.y));
-          normal = normalize((viewMatrix * vec4(wNormH, 0.0)).xyz);
-        }`)
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        #ifdef AGUA_DETALLE
-        {
-          vec3 V = normalize(vViewPosition), L = normalize(mat3(viewMatrix) * uDirSol);
-          float rs = max(dot(reflect(-L, normal), V), 0.0), arriba = step(0.0, uDirSol.y);
-          totalEmissiveRadiance += uColorSol * pow(rs, 120.0) * 1.15 * arriba;
-          float fres = pow(1.0 - max(dot(normal, V), 0.0), 3.2);
-          totalEmissiveRadiance += mix(vec3(0.55, 0.74, 0.92), uColorSol, 0.35) * fres * 0.18 * arriba;
-        }
-        #endif`);
-  };
-  m.customProgramCacheKey = () => 'agua-hielo-v2' + (baja ? 'b' : '');
+    const h = max(vProf, 0.0);
+    const esc = clamp(uEscarcha, 0.0, 1.0);
+    const kFondo = smoothstep(0.0, uHondura, h);
+    const fondoEf = mix(1.0, kFondo, float(0.35).add(esc.mul(0.65)));
+    const tinteProf = mix(uSomero, uHondo, fondoEf);
+    const colHielo = mix(texH, texH.mul(tinteProf.mul(1.38).add(vec3(0.26))), 0.56).toVar();
+    colHielo.mulAssign(mix(1.04, 0.78, smoothstep(uHondura, uHondura.mul(4.0), h)));
+
+    const escarchaRuido = ruido2TSL(vPosHielo.xz.mul(0.85).add(4.3)).mul(0.6)
+      .add(ruido2TSL(vPosHielo.xz.mul(2.4).sub(1.9)).mul(0.4));
+    const bordeNieve = float(1.0).sub(smoothstep(0.0, float(0.18).add(escarchaRuido.mul(0.25)), h)).toVar();
+    if (!baja) {
+      const anchoEsc = float(0.38).add(escarchaRuido.mul(0.85));
+      bordeNieve.assign(max(bordeNieve, float(1.0).sub(smoothstep(anchoEsc.mul(0.35), anchoEsc, vOrilla)).mul(step(vOrilla, 1.55))));
+    }
+    const escarchaSuave = smoothstep(0.58, 0.88, escarchaRuido).mul(0.22);
+    const fNieve = clamp(bordeNieve.mul(0.78).add(escarchaSuave), 0.0, 0.88).mul(esc);
+    colHielo.assign(mix(colHielo, vec3(0.90, 0.94, 0.98), fNieve));
+
+    const a = mix(0.84, 0.97, smoothstep(0.0, uHondura.mul(0.45), h)).toVar();
+    a.assign(max(a, fNieve.mul(0.94)));
+    a.mulAssign(smoothstep(-0.3, 0.02, vProf));
+    return vec4(colHielo, a);
+  })();
+
+  m.colorNode = hieloRgba.rgb;
+  m.opacityNode = hieloRgba.a;
+
+  m.normalNode = Fn(() => {
+    const uvH1 = vPosHielo.xz.div(uEscalaHielo);
+    const uvH2 = giroH.mul(uvH1.mul(0.37)).add(vec2(0.31, 0.19));
+    const nh1 = tHieloN.sample(uvH1).xyz.mul(2.0).sub(1.0);
+    const nh2 = tHieloN.sample(uvH2).xyz.mul(2.0).sub(1.0);
+    const mapN = normalize(vec3(nh1.xy.mul(0.72).add(nh2.xy.mul(0.45)).mul(uNormalScale), max(0.25, nh1.z.mul(nh2.z))));
+    const wNormH = normalize(vec3(mapN.x, max(0.35, mapN.z), mapN.y));
+    return transformNormalToView(wNormH);
+  })();
+
+  if (!baja) {
+    m.emissiveNode = Fn(() => {
+      const V = normalize(positionViewDirection);
+      const L = normalize(cameraViewMatrix.toMat3().mul(uDirSol));
+      const N = normalView;
+      const rs = max(dot(reflect(L.negate(), N), V), 0.0);
+      const arriba = step(0.0, uDirSol.y);
+      const spec = uColorSol.mul(pow(rs, 120.0)).mul(1.15).mul(arriba);
+      const fres = pow(float(1.0).sub(max(dot(N, V), 0.0)), 3.2);
+      const rim = mix(vec3(0.55, 0.74, 0.92), uColorSol, 0.35).mul(fres).mul(0.18).mul(arriba);
+      return spec.add(rim);
+    })();
+  }
   return m;
 }
-

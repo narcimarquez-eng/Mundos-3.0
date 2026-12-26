@@ -1,5 +1,5 @@
 // Editor de escenarios: terreno, pintura, caminos y elementos sobre un lienzo 3D.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import {
@@ -13,6 +13,7 @@ import { ModoPrueba } from './modo-prueba.js';
 import { crearMundoAPI } from './api.js';
 import { initModalIA } from './ia-modal.js';
 import { initModalCC0 } from './cc0-modal.js';
+import { crearRendererWebGPU, obtenerInfoGPU } from './motor-webgpu.js';
 
 const E = window.Escenario, A = window.Almacen, CAT = window.CatalogoRPG || [];
 const $ = id => document.getElementById(id);
@@ -37,14 +38,23 @@ let modoTransform = 'translate';
 const deshacer = [], rehacer = [];
 
 // ---------------------------------------------------------------------------
-// Three.js
+// Three.js WebGPU
 // ---------------------------------------------------------------------------
 const lienzo = $('lienzo');
-const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
+const renderer = await crearRendererWebGPU({ antialias: true, preserveDrawingBuffer: false });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 lienzo.appendChild(renderer.domElement);
+{
+  const infoGpu = obtenerInfoGPU(renderer);
+  const badge = document.createElement('span');
+  badge.id = 'est-gpu';
+  badge.textContent = infoGpu.api;
+  badge.title = `Backend activo: ${infoGpu.gpu}`;
+  badge.style.cssText = 'position:fixed;right:10px;bottom:8px;z-index:12;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;letter-spacing:.03em;pointer-events:none;background:rgba(15,23,42,.72);color:' + (infoGpu.backend === 'webgpu' ? '#5eead4' : '#fde68a') + ';border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(6px)';
+  document.body.appendChild(badge);
+}
 const scene = new THREE.Scene();
 const camara = new THREE.PerspectiveCamera(55, 1, 0.5, 30000);
 const orbita = new OrbitControls(camara, renderer.domElement);
@@ -2387,7 +2397,7 @@ function panelEscenario() {
     casilla('Sombras en cascada (CSM 3 rangos)', foto.csm !== false, v => {
       escena.setFotorrealismo({ csm: v }); renderPanel(); programarGuardado();
     }),
-    casilla('Bloom cinematográfico (EffectComposer)', foto.bloom !== false, v => {
+    casilla('Bloom cinematográfico (RenderPipeline)', foto.bloom !== false, v => {
       escena.setFotorrealismo({ bloom: v }); renderPanel(); programarGuardado();
     }),
     casilla('Oclusión ambiental (SSAO)', !!foto.ssao, v => {

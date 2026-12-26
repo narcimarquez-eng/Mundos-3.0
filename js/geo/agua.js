@@ -1,5 +1,12 @@
 // Cascadas reales: caída parabólica multicapa, rocas húmedas, nacimiento con musgo, poza y bruma
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, float, vec2, vec3, vec4, uniform, texture, varying,
+  attribute, uv, positionLocal, positionWorld, normalWorldGeometry, cameraPosition,
+  fwidth, abs, dot, normalize, length, sqrt, pow, atan, sin, cos,
+  min, max, clamp as clampTSL, mix, smoothstep, select
+} from 'three/tsl';
+import { hash21TSL, ruido2TSL } from '../tsl-ayuda.js';
 import { geoRocaForma, geoBoulderAcantilado, materialRoca } from '../rocas.js';
 import { crearMaterialPolyHaven, cargarSetPolyHavenPorId } from '../fotorrealismo.js';
 import { E, _texturasMusgoReal, _geosVegetacionRuina, clamp, prepararGeoDetalle, crearRnd, piedraDeBioma, texturaBruma, texturaGotaSalpicadura } from './comun.js';
@@ -328,220 +335,194 @@ function crearMaterialCascada(opts) {
   const baseAlfa = esDispersion
     ? def.alfa * 0.68
     : (capaInterna ? def.alfa * 0.58 : def.alfa);
-  const mat = new THREE.ShaderMaterial({
+  const _texDummyAgua = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+  _texDummyAgua.needsUpdate = true;
+  const uTiempoRef = tiempoUniform || { value: 0 };
+  const uTiempo = uTiempoRef.isNode ? uTiempoRef : uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);
+  const uColor = uniform(col);
+  const uColorClaro = uniform(colClaro);
+  const uColorEspuma = uniform(colEsp);
+  const uAlto = uniform(Math.max(1, alto));
+  const uAncho = uniform(Math.max(1, ancho));
+  const uLava = uniform(lava ? 1.0 : 0.0);
+  const uBruma = uniform(bruma);
+  const uInterna = uniform(capaInterna ? 1.0 : 0.0);
+  const uDispersion = uniform(esDispersion ? 1.0 : 0.0);
+  const uFactorEspuma = uniform(esDispersion ? def.factorEspuma * 1.42 : def.factorEspuma);
+  const uVelEstilo = uniform(esDispersion ? def.vel * 1.28 : def.vel);
+  const uBaseAlpha = uniform(baseAlfa);
+  const uFaseTramo = uniform(faseTramo || 0.0);
+  const uTexAgua = texture(texInicial || _texDummyAgua);
+  const uUsarTexAgua = uniform(texInicial ? (aguaPolyHaven ? 0.68 : 0.34) : 0.0);
+  const uLuzDia = uniform(1.0);
+
+  const aImpacto = attribute('aImpacto', 'vec3');
+  const vImpacto = varying(aImpacto, 'vCascImpacto');
+
+  const mat = new THREE.MeshBasicNodeMaterial({
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
-    uniforms: {
-      uTiempo: tiempoUniform || { value: 0 },
-      uColor: { value: col },
-      uColorClaro: { value: colClaro },
-      uColorEspuma: { value: colEsp },
-      uAlto: { value: Math.max(1, alto) },
-      uAncho: { value: Math.max(1, ancho) },
-      uLava: { value: lava ? 1.0 : 0.0 },
-      uBruma: { value: bruma },
-      uInterna: { value: capaInterna ? 1.0 : 0.0 },
-      uDispersion: { value: esDispersion ? 1.0 : 0.0 },
-      uFactorEspuma: { value: esDispersion ? def.factorEspuma * 1.42 : def.factorEspuma },
-      uVelEstilo: { value: esDispersion ? def.vel * 1.28 : def.vel },
-      uBaseAlpha: { value: baseAlfa },
-      uFaseTramo: { value: faseTramo || 0.0 },
-      uTexAgua: { value: texInicial },
-      uUsarTexAgua: { value: texInicial ? (aguaPolyHaven ? 0.68 : 0.34) : 0.0 },
-      uLuzDia: { value: 1.0 } // luz del día (la cascada de agua se apaga de noche; la de lava no)
-    },
-    vertexShader: `
-      attribute vec3 aImpacto;
-      varying vec2 vUv;
-      varying vec3 vNormalW;
-      varying vec3 vPosW;
-      varying vec3 vImpacto;
-      uniform float uTiempo;
-      uniform float uLava;
-      uniform float uDispersion;
-      uniform float uFaseTramo;
-      void main() {
-        vUv = uv;
-        vImpacto = aImpacto;
-        vec3 p = position;
-        float caida = 1.0 - uv.y;
-        float vel = uLava > 0.5 ? 1.6 : 5.0;
-        float turbRoca = aImpacto.x;
-        // Vibración orgánica del velo intensificada al chocar con las rocas húmedas
-        float vib = sin(uv.y * 13.0 + uTiempo * vel + uv.x * 8.5 + uFaseTramo * 3.1) * (0.065 * caida + 0.08 * turbRoca);
-        float choqueAlta = sin(uv.y * 26.0 + uTiempo * (vel * 2.05) - uv.x * 15.0 + uFaseTramo) * 0.048 * turbRoca;
-        p.z += vib + choqueAlta;
-        p.x += aImpacto.y * (0.042 + 0.032 * sin(uTiempo * vel * 1.55 + uv.y * 17.0));
-        if (uDispersion > 0.5) {
-          p.z += sin(uv.y * 18.0 + uTiempo * vel * 1.85 + uv.x * 7.0) * 0.055 * caida;
-        }
-        vec4 wp = modelMatrix * vec4(p, 1.0);
-        vPosW = wp.xyz;
-        vNormalW = normalize(mat3(modelMatrix) * normal);
-        gl_Position = projectionMatrix * viewMatrix * wp;
-      }
-    `,
-    fragmentShader: `
-      varying vec2 vUv;
-      varying vec3 vNormalW;
-      varying vec3 vPosW;
-      varying vec3 vImpacto;
-      uniform float uTiempo;
-      uniform vec3 uColor;
-      uniform vec3 uColorClaro;
-      uniform vec3 uColorEspuma;
-      uniform float uAlto;
-      uniform float uAncho;
-      uniform float uLava;
-      uniform float uBruma;
-      uniform float uInterna;
-      uniform float uDispersion;
-      uniform float uFactorEspuma;
-      uniform float uVelEstilo;
-      uniform float uBaseAlpha;
-      uniform float uFaseTramo;
-      uniform sampler2D uTexAgua;
-      uniform float uUsarTexAgua;
-      uniform float uLuzDia;
-
-      float hash21(vec2 p) {
-        p = fract(p * vec2(123.34, 456.21));
-        p += dot(p, p + 45.32);
-        return fract(p.x * p.y);
-      }
-      float noise2(vec2 p) {
-        vec2 i = floor(p), f = fract(p);
-        f = f * f * (3.0 - 2.0 * f);
-        float a = hash21(i), b = hash21(i + vec2(1.0, 0.0));
-        float c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
-        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-      }
-
-      void main() {
-        float caida = 1.0 - vUv.y; // 0 arriba, 1 abajo
-        float vel = (uLava > 0.5 ? 0.55 : (1.42 + clamp(uAlto * 0.035, 0.0, 0.85))) * uVelEstilo;
-        float sx = max(1.6, uAncho * 0.92);
-        float sy = max(1.6, uAlto * 0.28);
-
-        float impEsp = clamp(vImpacto.x, 0.0, 1.45);
-        float impDesv = vImpacto.y;
-        float impAbre = clamp(vImpacto.z, 0.0, 1.0);
-
-        float uCurvo = vUv.x - impDesv * 0.14;
-        float agit = impEsp * 0.55;
-
-        // Agua: hilos en metros que caen acelerando. Unos carriles van llenos y otros casi secos, y dejan ver la roca mojada
-        if (uLava < 0.5) {
-          float x = uCurvo * uAncho + uFaseTramo * 7.0, y = caida * uAlto, t = uTiempo * uVelEstilo;
-          float huella = max(fwidth(x), 1e-4);
-          float cae = sqrt(y + 1.5) * 1.9 - t * (2.3 + 0.4 * uInterna); // al acelerar se estira
-          float ondula = (noise2(vec2(x * 0.35, y * 0.22 - t * 0.5)) - 0.5) * (0.35 + 0.5 * caida);
-          float xo = x + ondula;
-          float carril = noise2(vec2(xo * 0.62, y * 0.05 - t * 0.05)) * 0.62 + noise2(vec2(xo * 1.7 + 5.1, y * 0.09 - t * 0.16)) * 0.38;
-          float h1 = noise2(vec2(xo * 2.6, cae)), h2 = noise2(vec2(xo * 6.1 + 3.7, cae * 1.6 + 2.0)), h3 = noise2(vec2(xo * 14.0 - 8.1, cae * 2.9));
-          float v1 = 1.0 - smoothstep(0.12, 0.40, huella), v2 = 1.0 - smoothstep(0.05, 0.17, huella), v3 = 1.0 - smoothstep(0.02, 0.075, huella);
-          h1 = mix(0.5, h1, v1); h2 = mix(0.5, h2, v2); h3 = mix(0.5, h3, v3); // lo que no cabe en un píxel, se apaga
-          float hilos = h1 * 0.44 + h2 * 0.33 + h3 * 0.23;
-          // Rachas: el agua cae a golpes, no como una tela
-          float racha = noise2(vec2(xo * 1.1, cae * 0.75)) * 0.55 + noise2(vec2(xo * 2.3 + 9.0, cae * 1.5)) * 0.45;
-
-          float nace = 1.0 - smoothstep(0.0, 0.10, caida);
-          float pie = smoothstep(0.80, 1.0, caida) * (0.45 + 0.55 * uBruma);
-          float choque = impEsp * (0.55 + 0.6 * racha);
-          float caudal = carril * 0.80 + racha * 0.62 + nace * 0.14 + pie * 0.30 + choque * 0.42 + (uFactorEspuma - 1.0) * 0.16 - 0.10 * caida;
-          float cuerpo = smoothstep(0.38, 0.82, caudal + (hilos - 0.5) * 0.95);
-
-          // Los lados se deshilachan en hebras, a distinta altura cada una
-          float lado = min(vUv.x, 1.0 - vUv.x) * uAncho, fleco = min(1.5, uAncho * 0.2);
-          float corte = (0.12 + 0.88 * noise2(vec2(y * 0.42 + (vUv.x > 0.5 ? 31.0 : 0.0) + uFaseTramo, t * 0.12))) * fleco * (uDispersion > 0.5 ? 0.6 : 1.0);
-          float borde = smoothstep(corte * 0.25, corte + 0.35, lado + (hilos - 0.5) * 1.5 * fleco * 0.6);
-          borde *= smoothstep(0.0, 0.12, lado);
-          float arriba = smoothstep(0.0, 0.02 + 0.05 * h1, caida);
-          float abajo = uDispersion > 0.5 ? smoothstep(0.0, 0.55, vUv.y + (hilos - 0.5) * 0.5) : smoothstep(-0.01, 0.05, vUv.y);
-
-          // Lámina fina y oscura donde hay poca; blanca y con relieve donde va llena de aire
-          float luz = clamp(0.34 + (hilos - 0.5) * 1.35 + racha * 0.55 + choque * 0.35 + pie * 0.30, 0.0, 1.0);
-          vec3 blanca = mix(mix(uColorClaro, vec3(0.60, 0.69, 0.75), 0.55), uColorEspuma * 0.97, luz);
-          vec3 fina = mix(uColor * 0.9, uColorClaro, 0.35 + 0.4 * hilos);
-          vec3 col = mix(fina, blanca, smoothstep(0.10, 0.62, cuerpo + choque * 0.3));
-          if (uUsarTexAgua > 0.5) {
-            vec2 uvT = vec2(x * 0.3, vUv.y * uAlto * 0.18 + t * 0.45);
-            col *= 0.72 + 0.56 * dot(texture2D(uTexAgua, uvT).rgb, vec3(0.299, 0.587, 0.114));
-          }
-          vec3 ojo = normalize(cameraPosition - vPosW);
-          float fres = pow(1.0 - abs(dot(normalize(vNormalW), ojo)), 3.0);
-          col = min(col + vec3(0.07, 0.09, 0.11) * fres, vec3(0.98));
-
-          float calado = 1.0 - smoothstep(0.25, 0.9, impAbre * (0.7 + 0.5 * h1)) * 0.75;
-          float alfa = clamp(mix(0.10, 1.02, cuerpo) * uBaseAlpha * 1.28, 0.0, 0.97) * borde * arriba * abajo * calado;
-          if (uDispersion > 0.5) alfa *= smoothstep(0.30 + 0.35 * caida, 0.75, hilos * 0.6 + racha * 0.6);
-          if (alfa < 0.02) discard;
-          gl_FragColor = vec4(col * uLuzDia, alfa);
-          return;
-        }
-
-        // Lava: filamentos incandescentes
-        vec2 q1 = vec2(uCurvo * sx * 1.35 + uFaseTramo * 2.7, vUv.y * sy * 0.78 + uTiempo * vel);
-        vec2 q2 = vec2(uCurvo * sx * 3.1 + 7.4 + impDesv * 1.2 + uFaseTramo, vUv.y * sy * 1.55 + uTiempo * vel * 1.46);
-        vec2 q3 = vec2(uCurvo * sx * 6.2 - 3.1 - uFaseTramo * 1.9, vUv.y * sy * 2.55 + uTiempo * vel * 2.05);
-        float n1 = noise2(q1);
-        float n2 = noise2(q2);
-        float n3 = noise2(q3);
-        float nChoque = noise2(vec2(uCurvo * sx * 4.6 + impDesv * 2.5, vUv.y * sy * 3.3 + uTiempo * vel * 2.25));
-        float estrias = n1 * 0.44 + n2 * 0.34 + n3 * 0.22 + agit * (nChoque - 0.34) * 0.46;
-
-        // Textura desplazándose con la caída
-        vec3 texMuestra = vec3(1.0);
-        if (uUsarTexAgua > 0.01) {
-          vec2 uvT1 = vec2(uCurvo * max(1.0, uAncho * 0.36) + uFaseTramo * 0.17, vUv.y * max(1.0, uAlto * 0.16) + uTiempo * vel * 0.34);
-          vec2 uvT2 = vec2(uCurvo * max(1.0, uAncho * 0.58) + 0.37, vUv.y * max(1.0, uAlto * 0.26) + uTiempo * vel * 0.54);
-          texMuestra = mix(texture2D(uTexAgua, uvT1).rgb, texture2D(uTexAgua, uvT2).rgb, 0.44);
-        }
-
-        // Bordes laterales y superior orgánicos con degradado irregular basado en ruido (sin cortes rectos)
-        float nBordeL = noise2(vec2(vUv.y * sy * 1.15 + uFaseTramo * 4.1, uTiempo * vel * 0.24 + 1.3));
-        float nBordeR = noise2(vec2(vUv.y * sy * 1.25 - uFaseTramo * 3.3, uTiempo * vel * 0.26 + 9.7));
-        float nFleco = noise2(vec2(vUv.x * sx * 2.4 + uFaseTramo, vUv.y * sy * 1.80 + uTiempo * vel * 0.82));
-        float nGotaB = noise2(vec2(vUv.x * sx * 5.2 - uFaseTramo * 1.7, vUv.y * sy * 3.2 + uTiempo * vel * 1.35));
-        float margenL = uDispersion > 0.5 ? 0.22 : 0.055;
-        float cutL = margenL + nBordeL * 0.11 + n2 * 0.05 + nGotaB * 0.035;
-        float cutR = margenL + nBordeR * 0.11 + n3 * 0.05 + nGotaB * 0.035;
-        float suavL = smoothstep(0.015 + nBordeL * 0.03, cutL + 0.13, vUv.x);
-        float suavR = 1.0 - smoothstep(1.0 - cutR - 0.13, 0.985 - nBordeR * 0.03, vUv.x);
-        float bordeL = suavL * suavR;
-        float zonaOrilla = 1.0 - smoothstep(0.10, 0.28, min(vUv.x, 1.0 - vUv.x));
-        bordeL *= mix(1.0, smoothstep(0.18, 0.78, nFleco * 0.55 + nGotaB * 0.45), zonaOrilla * 0.72);
-
-        float nBordeTop = noise2(vec2(vUv.x * sx * 2.1 + uFaseTramo * 2.3, uTiempo * vel * 0.22 + 4.7)) * 0.58
-                        + noise2(vec2(vUv.x * sx * 4.8 - uFaseTramo * 1.4, vUv.y * sy * 1.9 + uTiempo * vel * 0.85)) * 0.42;
-        float topInicio = 0.996 - nBordeTop * 0.032;
-        float topPleno = (uDispersion > 0.5 ? 0.84 : 0.915) - nBordeTop * 0.055;
-        float bordeT = 1.0 - smoothstep(topPleno, topInicio, vUv.y);
-        float bordeB = smoothstep(0.0, uDispersion > 0.5 ? 0.42 : 0.10 + n2 * 0.04, vUv.y);
-
-        // Separación natural en cortinas espumosas manteniendo presencia clara frente a la roca oscura
-        float centroX = 1.0 - abs(vUv.x * 2.0 - 1.0);
-        float cortina = smoothstep(0.12, 0.54, n1 * 0.55 + nFleco * 0.35 + centroX * 0.38);
-        float caladoRoca = 1.0 - smoothstep(0.32, 0.94, impAbre * (0.72 + 0.38 * n2)) * 0.58;
-        if (uDispersion > 0.5) {
-          float flecos = smoothstep(0.18 + caida * 0.42, 0.74, estrias * 0.7 + nChoque * 0.45);
-          bordeL *= mix(1.0, flecos, clamp(caida * 1.15, 0.0, 1.0));
-        }
-
-        float incand = smoothstep(0.28, 0.82, estrias + 0.18 * (1.0 - caida) + impEsp * 0.36);
-        vec3 oscuro = vec3(0.16, 0.05, 0.03);
-        vec3 rojo = max(uColor, vec3(0.85, 0.20, 0.03));
-        vec3 oro = vec3(1.0, 0.82, 0.28);
-        vec3 col = mix(oscuro, rojo, smoothstep(0.15, 0.55, incand));
-        col = mix(col, oro, smoothstep(0.55, 0.90, incand));
-        if (uUsarTexAgua > 0.5) col = mix(col, texMuestra * vec3(1.35, 0.65, 0.25), 0.35);
-        float alfa = bordeL * bordeT * caladoRoca * (0.76 + 0.22 * incand) * mix(uDispersion > 0.5 ? 0.12 : 0.65, 1.0, bordeB);
-        if (alfa < 0.03) discard;
-        gl_FragColor = vec4(col, alfa);
-      }
-    `
+    toneMapped: false,
+    fog: true
   });
+
+  mat.positionNode = Fn(() => {
+    const vUv = uv();
+    const p = positionLocal.toVar();
+    const caida = float(1.0).sub(vUv.y);
+    const vel = select(uLava.greaterThan(0.5), float(1.6), float(5.0));
+    const turbRoca = aImpacto.x;
+    const vib = sin(vUv.y.mul(13.0).add(uTiempo.mul(vel)).add(vUv.x.mul(8.5)).add(uFaseTramo.mul(3.1)))
+      .mul(caida.mul(0.065).add(turbRoca.mul(0.08)));
+    const choqueAlta = sin(vUv.y.mul(26.0).add(uTiempo.mul(vel.mul(2.05))).sub(vUv.x.mul(15.0)).add(uFaseTramo))
+      .mul(0.048).mul(turbRoca);
+    p.z.addAssign(vib.add(choqueAlta));
+    p.x.addAssign(aImpacto.y.mul(float(0.042).add(sin(uTiempo.mul(vel.mul(1.55)).add(vUv.y.mul(17.0))).mul(0.032))));
+    If(uDispersion.greaterThan(0.5), () => {
+      p.z.addAssign(sin(vUv.y.mul(18.0).add(uTiempo.mul(vel.mul(1.85))).add(vUv.x.mul(7.0))).mul(0.055).mul(caida));
+    });
+    return p;
+  })();
+
+  const resCasc = Fn(() => {
+    const vUv = uv();
+    const caida = float(1.0).sub(vUv.y);
+    const vel = select(uLava.greaterThan(0.5), float(0.55), float(1.42).add(clampTSL(uAlto.mul(0.035), 0.0, 0.85))).mul(uVelEstilo);
+    const sx = max(1.6, uAncho.mul(0.92));
+    const sy = max(1.6, uAlto.mul(0.28));
+    const impEsp = clampTSL(vImpacto.x, 0.0, 1.45);
+    const impDesv = vImpacto.y;
+    const impAbre = clampTSL(vImpacto.z, 0.0, 1.0);
+    const uCurvo = vUv.x.sub(impDesv.mul(0.14));
+    const agit = impEsp.mul(0.55);
+
+    const outCol = vec3(0.0).toVar();
+    const outAlfa = float(0.0).toVar();
+
+    If(uLava.lessThan(0.5), () => {
+      const x = uCurvo.mul(uAncho).add(uFaseTramo.mul(7.0));
+      const y = caida.mul(uAlto);
+      const t = uTiempo.mul(uVelEstilo);
+      const huella = max(fwidth(x), 1e-4);
+      const cae = sqrt(y.add(1.5)).mul(1.9).sub(t.mul(float(2.3).add(uInterna.mul(0.4))));
+      const ondula = ruido2TSL(vec2(x.mul(0.35), y.mul(0.22).sub(t.mul(0.5)))).sub(0.5).mul(float(0.35).add(caida.mul(0.5)));
+      const xo = x.add(ondula);
+      const carril = ruido2TSL(vec2(xo.mul(0.62), y.mul(0.05).sub(t.mul(0.05)))).mul(0.62)
+        .add(ruido2TSL(vec2(xo.mul(1.7).add(5.1), y.mul(0.09).sub(t.mul(0.16)))).mul(0.38));
+      const h1Raw = ruido2TSL(vec2(xo.mul(2.6), cae));
+      const h2Raw = ruido2TSL(vec2(xo.mul(6.1).add(3.7), cae.mul(1.6).add(2.0)));
+      const h3Raw = ruido2TSL(vec2(xo.mul(14.0).sub(8.1), cae.mul(2.9)));
+      const h1 = mix(0.5, h1Raw, float(1.0).sub(smoothstep(0.12, 0.40, huella)));
+      const h2 = mix(0.5, h2Raw, float(1.0).sub(smoothstep(0.05, 0.17, huella)));
+      const h3 = mix(0.5, h3Raw, float(1.0).sub(smoothstep(0.02, 0.075, huella)));
+      const hilos = h1.mul(0.44).add(h2.mul(0.33)).add(h3.mul(0.23));
+      const racha = ruido2TSL(vec2(xo.mul(1.1), cae.mul(0.75))).mul(0.55)
+        .add(ruido2TSL(vec2(xo.mul(2.3).add(9.0), cae.mul(1.5))).mul(0.45));
+      const nace = float(1.0).sub(smoothstep(0.0, 0.10, caida));
+      const pie = smoothstep(0.80, 1.0, caida).mul(float(0.45).add(uBruma.mul(0.55)));
+      const choque = impEsp.mul(float(0.55).add(racha.mul(0.6)));
+      const caudal = carril.mul(0.80).add(racha.mul(0.62)).add(nace.mul(0.14)).add(pie.mul(0.30)).add(choque.mul(0.42))
+        .add(uFactorEspuma.sub(1.0).mul(0.16)).sub(caida.mul(0.10));
+      const cuerpo = smoothstep(0.38, 0.82, caudal.add(hilos.sub(0.5).mul(0.95)));
+
+      const lado = min(vUv.x, float(1.0).sub(vUv.x)).mul(uAncho);
+      const fleco = min(1.5, uAncho.mul(0.2));
+      const ladoOff = select(vUv.x.greaterThan(0.5), float(31.0), float(0.0));
+      const corte = float(0.12).add(ruido2TSL(vec2(y.mul(0.42).add(ladoOff).add(uFaseTramo), t.mul(0.12))).mul(0.88))
+        .mul(fleco).mul(select(uDispersion.greaterThan(0.5), float(0.6), float(1.0)));
+      const borde = smoothstep(corte.mul(0.25), corte.add(0.35), lado.add(hilos.sub(0.5).mul(1.5).mul(fleco).mul(0.6)))
+        .mul(smoothstep(0.0, 0.12, lado));
+      const arriba = smoothstep(0.0, float(0.02).add(h1.mul(0.05)), caida);
+      const abajo = select(
+        uDispersion.greaterThan(0.5),
+        smoothstep(0.0, 0.55, vUv.y.add(hilos.sub(0.5).mul(0.5))),
+        smoothstep(-0.01, 0.05, vUv.y)
+      );
+      const luz = clampTSL(float(0.34).add(hilos.sub(0.5).mul(1.35)).add(racha.mul(0.55)).add(choque.mul(0.35)).add(pie.mul(0.30)), 0.0, 1.0);
+      const blanca = mix(mix(uColorClaro, vec3(0.60, 0.69, 0.75), 0.55), uColorEspuma.mul(0.97), luz);
+      const fina = mix(uColor.mul(0.9), uColorClaro, float(0.35).add(hilos.mul(0.4)));
+      const colW = mix(fina, blanca, smoothstep(0.10, 0.62, cuerpo.add(choque.mul(0.3)))).toVar();
+      If(uUsarTexAgua.greaterThan(0.5), () => {
+        const uvT = vec2(x.mul(0.3), vUv.y.mul(uAlto).mul(0.18).add(t.mul(0.45)));
+        colW.mulAssign(float(0.72).add(dot(uTexAgua.sample(uvT).rgb, vec3(0.299, 0.587, 0.114)).mul(0.56)));
+      });
+      const ojo = normalize(cameraPosition.sub(positionWorld));
+      const fres = pow(max(0.0, float(1.0).sub(abs(dot(normalize(normalWorldGeometry), ojo)))), 3.0);
+      colW.assign(min(colW.add(vec3(0.07, 0.09, 0.11).mul(fres)), vec3(0.98)));
+      const calado = float(1.0).sub(smoothstep(0.25, 0.9, impAbre.mul(float(0.7).add(h1.mul(0.5)))).mul(0.75));
+      const alfaW = clampTSL(mix(0.10, 1.02, cuerpo).mul(uBaseAlpha).mul(1.28), 0.0, 0.97)
+        .mul(borde).mul(arriba).mul(abajo).mul(calado).toVar();
+      If(uDispersion.greaterThan(0.5), () => {
+        alfaW.mulAssign(smoothstep(float(0.30).add(caida.mul(0.35)), 0.75, hilos.mul(0.6).add(racha.mul(0.6))));
+      });
+      If(alfaW.lessThan(0.02), () => { Discard(); });
+      outCol.assign(colW.mul(uLuzDia));
+      outAlfa.assign(alfaW);
+    }).Else(() => {
+      const q1 = vec2(uCurvo.mul(sx).mul(1.35).add(uFaseTramo.mul(2.7)), vUv.y.mul(sy).mul(0.78).add(uTiempo.mul(vel)));
+      const q2 = vec2(uCurvo.mul(sx).mul(3.1).add(7.4).add(impDesv.mul(1.2)).add(uFaseTramo), vUv.y.mul(sy).mul(1.55).add(uTiempo.mul(vel.mul(1.46))));
+      const q3 = vec2(uCurvo.mul(sx).mul(6.2).sub(3.1).sub(uFaseTramo.mul(1.9)), vUv.y.mul(sy).mul(2.55).add(uTiempo.mul(vel.mul(2.05))));
+      const n1 = ruido2TSL(q1);
+      const n2 = ruido2TSL(q2);
+      const n3 = ruido2TSL(q3);
+      const nChoque = ruido2TSL(vec2(uCurvo.mul(sx).mul(4.6).add(impDesv.mul(2.5)), vUv.y.mul(sy).mul(3.3).add(uTiempo.mul(vel.mul(2.25)))));
+      const estrias = n1.mul(0.44).add(n2.mul(0.34)).add(n3.mul(0.22)).add(agit.mul(nChoque.sub(0.34)).mul(0.46));
+
+      const texMuestra = vec3(1.0).toVar();
+      If(uUsarTexAgua.greaterThan(0.01), () => {
+        const uvT1 = vec2(uCurvo.mul(max(1.0, uAncho.mul(0.36))).add(uFaseTramo.mul(0.17)), vUv.y.mul(max(1.0, uAlto.mul(0.16))).add(uTiempo.mul(vel.mul(0.34))));
+        const uvT2 = vec2(uCurvo.mul(max(1.0, uAncho.mul(0.58))).add(0.37), vUv.y.mul(max(1.0, uAlto.mul(0.26))).add(uTiempo.mul(vel.mul(0.54))));
+        texMuestra.assign(mix(uTexAgua.sample(uvT1).rgb, uTexAgua.sample(uvT2).rgb, 0.44));
+      });
+
+      const nBordeL = ruido2TSL(vec2(vUv.y.mul(sy).mul(1.15).add(uFaseTramo.mul(4.1)), uTiempo.mul(vel.mul(0.24)).add(1.3)));
+      const nBordeR = ruido2TSL(vec2(vUv.y.mul(sy).mul(1.25).sub(uFaseTramo.mul(3.3)), uTiempo.mul(vel.mul(0.26)).add(9.7)));
+      const nFleco = ruido2TSL(vec2(vUv.x.mul(sx).mul(2.4).add(uFaseTramo), vUv.y.mul(sy).mul(1.80).add(uTiempo.mul(vel.mul(0.82)))));
+      const nGotaB = ruido2TSL(vec2(vUv.x.mul(sx).mul(5.2).sub(uFaseTramo.mul(1.7)), vUv.y.mul(sy).mul(3.2).add(uTiempo.mul(vel.mul(1.35)))));
+      const margenL = select(uDispersion.greaterThan(0.5), float(0.22), float(0.055));
+      const cutL = margenL.add(nBordeL.mul(0.11)).add(n2.mul(0.05)).add(nGotaB.mul(0.035));
+      const cutR = margenL.add(nBordeR.mul(0.11)).add(n3.mul(0.05)).add(nGotaB.mul(0.035));
+      const suavL = smoothstep(float(0.015).add(nBordeL.mul(0.03)), cutL.add(0.13), vUv.x);
+      const suavR = float(1.0).sub(smoothstep(float(1.0).sub(cutR).sub(0.13), float(0.985).sub(nBordeR.mul(0.03)), vUv.x));
+      const zonaOrilla = float(1.0).sub(smoothstep(0.10, 0.28, min(vUv.x, float(1.0).sub(vUv.x))));
+      const bordeL = suavL.mul(suavR).mul(mix(1.0, smoothstep(0.18, 0.78, nFleco.mul(0.55).add(nGotaB.mul(0.45))), zonaOrilla.mul(0.72))).toVar();
+
+      const nBordeTop = ruido2TSL(vec2(vUv.x.mul(sx).mul(2.1).add(uFaseTramo.mul(2.3)), uTiempo.mul(vel.mul(0.22)).add(4.7))).mul(0.58)
+        .add(ruido2TSL(vec2(vUv.x.mul(sx).mul(4.8).sub(uFaseTramo.mul(1.4)), vUv.y.mul(sy).mul(1.9).add(uTiempo.mul(vel.mul(0.85))))).mul(0.42));
+      const topInicio = float(0.996).sub(nBordeTop.mul(0.032));
+      const topPleno = select(uDispersion.greaterThan(0.5), float(0.84), float(0.915)).sub(nBordeTop.mul(0.055));
+      const bordeT = float(1.0).sub(smoothstep(topPleno, topInicio, vUv.y));
+      const bordeB = smoothstep(0.0, select(uDispersion.greaterThan(0.5), float(0.42), float(0.10).add(n2.mul(0.04))), vUv.y);
+      const caladoRoca = float(1.0).sub(smoothstep(0.32, 0.94, impAbre.mul(float(0.72).add(n2.mul(0.38)))).mul(0.58));
+      If(uDispersion.greaterThan(0.5), () => {
+        const flecos = smoothstep(float(0.18).add(caida.mul(0.42)), 0.74, estrias.mul(0.7).add(nChoque.mul(0.45)));
+        bordeL.mulAssign(mix(1.0, flecos, clampTSL(caida.mul(1.15), 0.0, 1.0)));
+      });
+      const incand = smoothstep(0.28, 0.82, estrias.add(float(1.0).sub(caida).mul(0.18)).add(impEsp.mul(0.36)));
+      const rojo = max(uColor, vec3(0.85, 0.20, 0.03));
+      const colL = mix(vec3(0.16, 0.05, 0.03), rojo, smoothstep(0.15, 0.55, incand))
+        .mix(vec3(1.0, 0.82, 0.28), smoothstep(0.55, 0.90, incand)).toVar();
+      If(uUsarTexAgua.greaterThan(0.5), () => {
+        colL.assign(mix(colL, texMuestra.mul(vec3(1.35, 0.65, 0.25)), 0.35));
+      });
+      const alfaL = bordeL.mul(bordeT).mul(caladoRoca).mul(float(0.76).add(incand.mul(0.22)))
+        .mul(mix(select(uDispersion.greaterThan(0.5), float(0.12), float(0.65)), float(1.0), bordeB));
+      If(alfaL.lessThan(0.03), () => { Discard(); });
+      outCol.assign(colL);
+      outAlfa.assign(alfaL);
+    });
+    return vec4(outCol, outAlfa);
+  })();
+
+  mat.colorNode = resCasc.rgb;
+  mat.opacityNode = resCasc.a;
+  mat.uniforms = {
+    uTiempo, uColor, uColorClaro, uColorEspuma, uAlto, uAncho, uLava, uBruma,
+    uInterna, uDispersion, uFactorEspuma, uVelEstilo, uBaseAlpha, uFaseTramo,
+    uTexAgua, uUsarTexAgua, uLuzDia
+  };
+  mat.userData.tslTipo = 'cascada-velo';
 
   if (aguaPolyHaven) {
     cargarSetPolyHavenPorId(aguaPolyHaven, set => {
@@ -565,70 +546,50 @@ function crearMaterialPozaEspuma(colorHex, estiloAgua, tiempoUniform, aguaPolyHa
   const colClaro = new THREE.Color(def.claro);
   const colEsp = new THREE.Color(def.espuma);
   const texInicial = texturaAguaCascada(estiloAgua);
-  const mat = new THREE.ShaderMaterial({
+  const _texDummyPoza = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+  _texDummyPoza.needsUpdate = true;
+  const uTiempoRef = tiempoUniform || { value: 0 };
+  const uTiempo = uTiempoRef.isNode ? uTiempoRef : uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);
+  const uColor = uniform(col);
+  const uColorClaro = uniform(colClaro);
+  const uColorEspuma = uniform(colEsp);
+  const uTexAgua = texture(texInicial || _texDummyPoza);
+  const uUsarTexAgua = uniform(texInicial ? (aguaPolyHaven ? 0.62 : 0.30) : 0.0);
+  const uLuzDia = uniform(1.0);
+
+  const mat = new THREE.MeshBasicNodeMaterial({
     transparent: true,
     depthWrite: false,
-    uniforms: {
-      uTiempo: tiempoUniform || { value: 0 },
-      uColor: { value: col },
-      uColorClaro: { value: colClaro },
-      uColorEspuma: { value: colEsp },
-      uTexAgua: { value: texInicial },
-      uUsarTexAgua: { value: texInicial ? (aguaPolyHaven ? 0.62 : 0.30) : 0.0 },
-      uLuzDia: { value: 1.0 }
-    },
-    vertexShader: `
-      varying vec2 vUv;
-      void main() {
-        vUv = uv;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }
-    `,
-    fragmentShader: `
-      varying vec2 vUv;
-      uniform float uTiempo;
-      uniform vec3 uColor;
-      uniform vec3 uColorClaro;
-      uniform vec3 uColorEspuma;
-      uniform sampler2D uTexAgua;
-      uniform float uUsarTexAgua;
-      uniform float uLuzDia;
-      float hash21(vec2 p) {
-        p = fract(p * vec2(234.17, 517.83));
-        p += dot(p, p + 31.4);
-        return fract(p.x * p.y);
-      }
-      float noise2(vec2 p) {
-        vec2 i = floor(p), f = fract(p);
-        f = f * f * (3.0 - 2.0 * f);
-        return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-                   mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
-      }
-      void main() {
-        vec2 p = vUv * 2.0 - 1.0;
-        float r = length(p);
-        if (r > 1.0) discard;
-        float ang = atan(p.y, p.x);
-        float n = noise2(vec2(cos(ang) * 3.0 + r * 4.0 - uTiempo * 0.9, sin(ang) * 3.0 + r * 4.0));
-        float ondas = sin(r * 19.0 - uTiempo * 5.2 + n * 3.2) * 0.5 + 0.5;
-        float nucleo = smoothstep(0.68, 0.08, r);
-        float anillos = smoothstep(0.55, 0.90, ondas) * smoothstep(0.95, 0.18, r);
-        float espuma = clamp(nucleo * (0.72 + 0.35 * n) + anillos * 0.62, 0.0, 1.0);
-        vec3 base = mix(uColor * 0.85, uColorClaro * 0.78, 0.42);
-        if (uUsarTexAgua > 0.01) {
-          vec2 uvRad = vUv * 2.2 + vec2(cos(ang), sin(ang)) * (-uTiempo * 0.18);
-          vec3 tx = texture2D(uTexAgua, uvRad).rgb;
-          float lumTx = dot(tx, vec3(0.299, 0.587, 0.114));
-          vec3 txNat = mix(vec3(lumTx) * vec3(0.92, 0.96, 1.0), tx, 0.42);
-          base = mix(base, base * (0.72 + txNat * 0.58), clamp(uUsarTexAgua, 0.0, 0.65));
-        }
-        vec3 col = mix(base, uColorEspuma * 0.86, espuma);
-        col = min(col, vec3(0.92));
-        float alfa = smoothstep(1.0, 0.25, r) * (0.24 + 0.56 * espuma);
-        gl_FragColor = vec4(col * uLuzDia, alfa);
-      }
-    `
+    toneMapped: false,
+    fog: true
   });
+  const resPoza = Fn(() => {
+    const vUv = uv();
+    const p = vUv.mul(2.0).sub(1.0);
+    const r = length(p);
+    If(r.greaterThan(1.0), () => { Discard(); });
+    const ang = atan(p.y, p.x);
+    const n = ruido2TSL(vec2(cos(ang).mul(3.0).add(r.mul(4.0)).sub(uTiempo.mul(0.9)), sin(ang).mul(3.0).add(r.mul(4.0))));
+    const ondas = sin(r.mul(19.0).sub(uTiempo.mul(5.2)).add(n.mul(3.2))).mul(0.5).add(0.5);
+    const nucleo = smoothstep(0.68, 0.08, r);
+    const anillos = smoothstep(0.55, 0.90, ondas).mul(smoothstep(0.95, 0.18, r));
+    const espuma = clampTSL(nucleo.mul(float(0.72).add(n.mul(0.35))).add(anillos.mul(0.62)), 0.0, 1.0);
+    const base = mix(uColor.mul(0.85), uColorClaro.mul(0.78), 0.42).toVar();
+    If(uUsarTexAgua.greaterThan(0.01), () => {
+      const uvRad = vUv.mul(2.2).add(vec2(cos(ang), sin(ang)).mul(uTiempo.mul(-0.18)));
+      const tx = uTexAgua.sample(uvRad).rgb;
+      const lumTx = dot(tx, vec3(0.299, 0.587, 0.114));
+      const txNat = mix(vec3(lumTx).mul(vec3(0.92, 0.96, 1.0)), tx, 0.42);
+      base.assign(mix(base, base.mul(float(0.72).add(txNat.mul(0.58))), clampTSL(uUsarTexAgua, 0.0, 0.65)));
+    });
+    const colOut = min(mix(base, uColorEspuma.mul(0.86), espuma), vec3(0.92));
+    const alfa = smoothstep(1.0, 0.25, r).mul(float(0.24).add(espuma.mul(0.56)));
+    return vec4(colOut.mul(uLuzDia), alfa);
+  })();
+  mat.colorNode = resPoza.rgb;
+  mat.opacityNode = resPoza.a;
+  mat.uniforms = { uTiempo, uColor, uColorClaro, uColorEspuma, uTexAgua, uUsarTexAgua, uLuzDia };
+  mat.userData.tslTipo = 'cascada-poza';
 
   if (aguaPolyHaven) {
     cargarSetPolyHavenPorId(aguaPolyHaven, set => {

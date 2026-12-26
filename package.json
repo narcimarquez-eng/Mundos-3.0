@@ -1,7 +1,7 @@
 {
   "name": "mundos-escenarios",
   "private": true,
-  "description": "Creador y visor de escenarios 3D (lienzo para juegos de rally, RPG, plataformas…)",
+  "description": "Mundos 3.0 · Creador y visor de escenarios 3D sobre WebGPURenderer + TSL (con respaldo automático WebGL2)",
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",

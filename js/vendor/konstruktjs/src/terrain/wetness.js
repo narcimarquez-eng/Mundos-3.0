@@ -6,8 +6,15 @@ import {
   NoColorSpace,
   RGBAFormat,
   UnsignedByteType,
-  Vector3
-} from 'three'
+  Vector3,
+  MeshStandardNodeMaterial
+} from 'three/webgpu'
+import {
+  Fn, float, vec2, vec4, uniform, texture, select,
+  positionWorld, positionLocal, clamp, mix, max, smoothstep,
+  materialColor, materialRoughness
+} from 'three/tsl'
+import { convertirANodeMaterial } from '../../../../tsl-ayuda.js'
 import { surveyInverse, updateSurveyWorld } from '../rigid.js'
 
 const DEFAULT_BAND = 0.23
@@ -176,107 +183,45 @@ function createEmptyTexture() {
   return makeTexture(EMPTY_BYTES, 1, 1, 'KonstruktJS wetness: empty field')
 }
 
-const vertexWetness = `
-varying vec3 vKJSWetWorldPosition;
-#ifdef KJS_WET_LOCAL
-uniform mat4 uKJSWetModelToLocal;
-#endif
-`
-
-const fragmentWetness = `
-varying vec3 vKJSWetWorldPosition;
-uniform float uKJSWetMode;
-uniform float uKJSWetLevel;
-uniform float uKJSWetBand;
-uniform float uKJSWetStrength;
-uniform sampler2D uKJSWetField;
-uniform vec4 uKJSWetBounds;
-uniform vec2 uKJSWetSize;
-uniform vec2 uKJSWetHeightRange;
-
-vec2 kjsWetFieldCell(vec3 worldPosition) {
-  if (uKJSWetMode < 0.5) return vec2(uKJSWetLevel, 1.0);
-  vec2 uv = clamp((worldPosition.xz - uKJSWetBounds.xy) / uKJSWetBounds.zw, 0.0, 1.0);
-  // Invalid texels store zero in both bytes. Undo their bilinear weight
-  // before decoding, so a dry cell never drags down its wet neighbour.
-  vec2 at = (uv * (uKJSWetSize - 1.0) + 0.5) / uKJSWetSize;
-  vec3 cell = texture2D(uKJSWetField, at).rgb;
-  float height = (cell.r * 256.0 + cell.g) / (257.0 * max(cell.b, 0.000001));
-  return vec2(mix(uKJSWetHeightRange.x, uKJSWetHeightRange.y, height), cell.b);
-}
-
-float kjsWetness(vec3 worldPosition) {
-  vec2 water = kjsWetFieldCell(worldPosition);
-  float distanceAboveWater = worldPosition.y - water.x;
-  float transition = max(uKJSWetBand, 0.000001);
-  float damp = 1.0 - smoothstep(0.0, transition, distanceAboveWater);
-  return clamp(damp * water.y * uKJSWetStrength, 0.0, 1.0);
-}
-`
-
-function replaceShaderChunk(source, chunk, replacement, label) {
-  const index = source.indexOf(chunk)
-  if (index < 0) throw new Error(`KonstruktJS wetness could not patch ${label}.`)
-  return source.slice(0, index) + replacement + source.slice(index + chunk.length)
-}
-
 function patchMaterial(material, uniforms) {
+  const mat = convertirANodeMaterial(material, MeshStandardNodeMaterial)
   const local = !!uniforms.uKJSWetModelToLocal
-  if (local) material.defines = { ...material.defines, KJS_WET_LOCAL: 1 }
-  const previousCompile = material.onBeforeCompile
-  // The Three.js default derives its key from this.onBeforeCompile. Capture
-  // it before wrapping so two different host shaders cannot share a program.
-  const previousCacheKey = material.customProgramCacheKey()
-  material.onBeforeCompile = function (shader, renderer) {
-    if (previousCompile) previousCompile.call(this, shader, renderer)
-    shader.vertexShader = replaceShaderChunk(
-      shader.vertexShader,
-      '#include <common>',
-      '#include <common>\n' + vertexWetness,
-      'the vertex common chunk'
-    )
-    shader.vertexShader = replaceShaderChunk(
-      shader.vertexShader,
-      '#include <worldpos_vertex>',
-      `#include <worldpos_vertex>
-vec4 kjsWetWorldPosition = vec4(transformed, 1.0);
-#ifdef USE_BATCHING
-kjsWetWorldPosition = batchingMatrix * kjsWetWorldPosition;
-#endif
-#ifdef USE_INSTANCING
-kjsWetWorldPosition = instanceMatrix * kjsWetWorldPosition;
-#endif
-#ifdef KJS_WET_LOCAL
-kjsWetWorldPosition = uKJSWetModelToLocal * kjsWetWorldPosition;
-#else
-kjsWetWorldPosition = modelMatrix * kjsWetWorldPosition;
-#endif
-vKJSWetWorldPosition = kjsWetWorldPosition.xyz;`,
-      'the world-position chunk'
-    )
-    shader.fragmentShader = replaceShaderChunk(
-      shader.fragmentShader,
-      '#include <common>',
-      '#include <common>\n' + fragmentWetness,
-      'the fragment common chunk'
-    )
-    shader.fragmentShader = replaceShaderChunk(
-      shader.fragmentShader,
-      '#include <color_fragment>',
-      '#include <color_fragment>\nfloat kjsWetFactor = kjsWetness(vKJSWetWorldPosition);\ndiffuseColor.rgb *= 1.0 - 0.24 * kjsWetFactor;',
-      'the color chunk'
-    )
-    shader.fragmentShader = replaceShaderChunk(
-      shader.fragmentShader,
-      '#include <roughnessmap_fragment>',
-      '#include <roughnessmap_fragment>\nroughnessFactor = mix(roughnessFactor, max(0.14, roughnessFactor * 0.68), kjsWetFactor);',
-      'the roughness chunk'
-    )
-    Object.assign(shader.uniforms, uniforms)
-  }
-  material.customProgramCacheKey = () => previousCacheKey + '|konstruktjs-wetness-v1' + (local ? '-local' : '')
-  material.needsUpdate = true
-  return material
+  const uMode = uniform(uniforms.uKJSWetMode.value).onFrameUpdate(() => uniforms.uKJSWetMode.value)
+  const uLevel = uniform(uniforms.uKJSWetLevel.value).onFrameUpdate(() => uniforms.uKJSWetLevel.value)
+  const uBand = uniform(uniforms.uKJSWetBand.value).onFrameUpdate(() => uniforms.uKJSWetBand.value)
+  const uStrength = uniform(uniforms.uKJSWetStrength.value).onFrameUpdate(() => uniforms.uKJSWetStrength.value)
+  const uBounds = uniform(new Float32Array(uniforms.uKJSWetBounds.value)).onFrameUpdate(() => uniforms.uKJSWetBounds.value)
+  const uSize = uniform(new Float32Array(uniforms.uKJSWetSize.value)).onFrameUpdate(() => uniforms.uKJSWetSize.value)
+  const uHeightRange = uniform(new Float32Array(uniforms.uKJSWetHeightRange.value)).onFrameUpdate(() => uniforms.uKJSWetHeightRange.value)
+  const tField = texture(uniforms.uKJSWetField.value).onRenderUpdate(() => {
+    tField.value = uniforms.uKJSWetField.value
+  })
+  const uToLocal = local
+    ? uniform(uniforms.uKJSWetModelToLocal.value).onFrameUpdate(() => uniforms.uKJSWetModelToLocal.value)
+    : null
+
+  const worldPos = uToLocal ? uToLocal.mul(vec4(positionLocal, 1.0)).xyz : positionWorld
+
+  const wetFactor = Fn(() => {
+    const uvRaw = clamp(worldPos.xz.sub(uBounds.xy).div(max(uBounds.zw, vec2(0.000001))), vec2(0.0), vec2(1.0))
+    const at = uvRaw.mul(uSize.sub(1.0)).add(0.5).div(max(uSize, vec2(1.0)))
+    const cell = tField.sample(at).rgb
+    const hDec = cell.r.mul(256.0).add(cell.g).div(max(cell.b, 0.000001).mul(257.0))
+    const hField = mix(uHeightRange.x, uHeightRange.y, hDec)
+    const waterY = select(uMode.lessThan(0.5), uLevel, hField)
+    const valid = select(uMode.lessThan(0.5), float(1.0), cell.b)
+    const dist = worldPos.y.sub(waterY)
+    const transition = max(uBand, 0.000001)
+    const damp = float(1.0).sub(smoothstep(0.0, transition, dist))
+    return clamp(damp.mul(valid).mul(uStrength), 0.0, 1.0)
+  })()
+
+  mat.colorNode = materialColor.rgb.mul(float(1.0).sub(wetFactor.mul(0.24)))
+  mat.roughnessNode = mix(materialRoughness, max(0.14, materialRoughness.mul(0.68)), wetFactor)
+  mat.userData = mat.userData || {}
+  mat.userData.tslTipo = 'konstruktjs-wetness-v1' + (local ? '-local' : '')
+  mat.needsUpdate = true
+  return mat
 }
 
 function createUniforms(band, strength, emptyTexture, initialWaterAt) {
@@ -300,12 +245,9 @@ function createUniforms(band, strength, emptyTexture, initialWaterAt) {
 export function createWetness(root, waterAt, options = {}) {
   return installWetness(root, waterAt, options, (source, uniforms, _listeners, toLocal) => {
     const clone = source.clone()
-    // Three.js Material.copy omits function properties.
-    clone.onBeforeCompile = source.onBeforeCompile
-    clone.customProgramCacheKey = source.customProgramCacheKey
     const render = source.onBeforeRender
     clone.onBeforeRender = !toLocal ? render : function (renderer, scene, camera, geometry, object, group) {
-      render.call(this, renderer, scene, camera, geometry, object, group)
+      if (render) render.call(this, renderer, scene, camera, geometry, object, group)
       toLocal(object)
     }
     return patchMaterial(clone, uniforms)

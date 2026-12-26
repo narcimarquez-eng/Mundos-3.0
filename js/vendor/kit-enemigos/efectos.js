@@ -11,7 +11,12 @@
 //
 // Las capas y sus parámetros se explican en AGENTS.md.
 // Generado a partir de src/engine/skillFx.ts: si cambias uno, cambia el otro.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, float, vec4, uniform, attribute, varying, uv,
+  positionLocal, positionView, normalView, abs, dot, normalize, length, pow, sin, max
+} from 'three/tsl';
+import { crearGeometriaSpritesInstanciados } from '../../tsl-ayuda.js';
 /** Momento del impacto, común a la pose, los efectos y el daño. */
 export const SKILL_HIT = 0.42;
 const rnd = (i, s) => {
@@ -134,14 +139,6 @@ function groundTexture(art) {
     }
     return new THREE.CanvasTexture(c);
 }
-const VERT = `attribute float size; attribute vec4 tint; uniform float halfH; varying vec4 vT;
-void main(){ vT=tint; vec4 m=modelViewMatrix*vec4(position,1.); gl_Position=projectionMatrix*m;
-gl_PointSize=size*projectionMatrix[1][1]*halfH/max(.1,-m.z); }`;
-const FRAG = `varying vec4 vT; void main(){ float d=length(gl_PointCoord-.5)*2.; if(d>1.) discard;
-float a=pow(1.-d,1.7)*vT.a; gl_FragColor=vec4(vT.rgb*(1.+.35*(1.-d)),1.);
-#include <colorspace_fragment>
-gl_FragColor=vec4(gl_FragColor.rgb*a,a*.75);
-}`;
 export class SkillFx {
     spec;
     mouth;
@@ -180,14 +177,32 @@ export class SkillFx {
     }
     /** Nube de partículas suaves: `at(i)` escribe posición, tamaño, color y opacidad. */
     cloud(n, parent) {
-        const g = this.keep(new THREE.BufferGeometry());
         const pos = new Float32Array(n * 3), size = new Float32Array(n), tint = new Float32Array(n * 4);
-        g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-        g.setAttribute('size', new THREE.BufferAttribute(size, 1));
-        g.setAttribute('tint', new THREE.BufferAttribute(tint, 4));
-        const m = this.keep(new THREE.ShaderMaterial({ uniforms: { halfH: { value: 400 } }, vertexShader: VERT, fragmentShader: FRAG, transparent: true, depthWrite: false, premultipliedAlpha: true }));
-        const pts = new THREE.Points(g, m), view = new THREE.Vector4();
-        pts.onBeforeRender = (gl) => { m.uniforms.halfH.value = gl.getCurrentViewport(view).w / 2; m.uniformsNeedUpdate = true; };
+        const g = this.keep(crearGeometriaSpritesInstanciados(n, [
+            ['aPos', pos, 3],
+            ['size', size, 1],
+            ['tint', tint, 4]
+        ]));
+        const m = this.keep(new THREE.SpriteNodeMaterial({
+            transparent: true, depthWrite: false, premultipliedAlpha: true,
+            sizeAttenuation: true, toneMapped: false, fog: false
+        }));
+        m.positionNode = attribute('aPos', 'vec3');
+        m.scaleNode = attribute('size', 'float');
+        const vT = varying(attribute('tint', 'vec4'), 'vFxTint');
+        const resC = Fn(() => {
+            const d = length(uv().sub(0.5)).mul(2.0);
+            If(d.greaterThan(1.0), () => { Discard(); });
+            const a = pow(max(0.0, float(1.0).sub(d)), 1.7).mul(vT.a);
+            const col = vT.rgb.mul(float(1.0).add(float(1.0).sub(d).mul(0.35))).mul(a);
+            return vec4(col, a.mul(0.75));
+        })();
+        m.colorNode = resC.rgb;
+        m.opacityNode = resC.a;
+        m.userData.tslTipo = 'skillfx-cloud';
+        const pts = new THREE.Sprite(m);
+        pts.geometry = g;
+        pts.count = n;
         pts.frustumCulled = false;
         parent.add(pts);
         return {
@@ -201,7 +216,7 @@ export class SkillFx {
                 tint[i * 4 + 2] = c.b;
                 tint[i * 4 + 3] = a;
             },
-            flush: () => { for (const k of ['position', 'size', 'tint'])
+            flush: () => { for (const k of ['aPos', 'size', 'tint'])
                 g.getAttribute(k).needsUpdate = true; },
         };
     }
@@ -362,11 +377,18 @@ export class SkillFx {
             };
         }
         if (L.k === 'dome') {
-            const mat = this.keep(new THREE.ShaderMaterial({
-                transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, uniforms: { c: { value: A }, o: { value: 0 } },
-                vertexShader: 'varying float f; varying vec3 q; void main(){ q=position; vec4 m=modelViewMatrix*vec4(position,1.); f=1.-abs(dot(normalize(normalMatrix*normal),normalize(-m.xyz))); gl_Position=projectionMatrix*m; }',
-                fragmentShader: 'uniform vec3 c; uniform float o; varying float f; varying vec3 q; void main(){ float b=.5+.5*sin(q.y*26.+o*20.); gl_FragColor=vec4(c,(pow(f,2.2)*.9+b*.07+.05)*o);\n#include <colorspace_fragment>\n}',
+            const uC = uniform(A);
+            const uO = uniform(0);
+            const mat = this.keep(new THREE.MeshBasicNodeMaterial({
+                transparent: true, depthWrite: false, side: THREE.DoubleSide,
+                blending: THREE.AdditiveBlending, toneMapped: false, fog: false
             }));
+            const fNode = float(1.0).sub(abs(dot(normalize(normalView), normalize(positionView.negate()))));
+            const bNode = sin(positionLocal.y.mul(26.0).add(uO.mul(20.0))).mul(0.5).add(0.5);
+            mat.colorNode = uC;
+            mat.opacityNode = pow(max(0.0, fNode), 2.2).mul(0.9).add(bNode.mul(0.07)).add(0.05).mul(uO);
+            mat.uniforms = { c: uC, o: uO };
+            mat.userData.tslTipo = 'skillfx-dome';
             const m = new THREE.Mesh(this.keep(new THREE.SphereGeometry(1, 40, 24, 0, Math.PI * 2, 0, Math.PI / 2)), mat);
             G.add(m);
             return (v) => { m.scale.setScalar(Math.max(0.01, r * ease(v * 3))); mat.uniforms.o.value = bell(v, 0.1, 0.35); };

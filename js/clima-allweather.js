@@ -10,20 +10,20 @@
 //
 // Una sola simulación (createWeather) alimenta las dos fases. El sol lo sigue mandando el motor (hora + acimut): cada
 // fotograma se copia su dirección en el estado del tiempo para que cielo, sombras y luces coincidan.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { createWeather, presets } from './vendor/allweatherjs/weather.js';
 import { createPrecipitation } from './vendor/allweatherjs/precipitation.js';
 import { createLightning } from './vendor/allweatherjs/lightning.js';
+import { esWebGPUNativo } from './motor-webgpu.js';
 
 // Climas del editor → presets de AllWeatherJS
 const PRESET_CLIMA = { despejado: 'fair', lluvia: 'rain', tormenta: 'storm', nieve: 'snow', polvo: 'fair', ceniza: 'cloudy', luciernagas: 'clear' };
 export const CLIMAS_PRECIPITACION = new Set(['lluvia', 'tormenta', 'nieve']);
 const VEL_SONIDO = 343; // m/s, para el retraso del trueno
 
-// ¿Puede este renderer dibujar el cielo volumétrico?
+// ¿Puede este renderer dibujar el cielo volumétrico (AllWeatherJS GPU)?
 export function cieloVolumetricoDisponible(renderer) {
-  return !!(renderer && renderer.isWebGLRenderer && renderer.capabilities && renderer.capabilities.isWebGL2 &&
-    renderer.extensions && renderer.extensions.has('EXT_color_buffer_float'));
+  return esWebGPUNativo(renderer);
 }
 
 export class ClimaAllWeather {

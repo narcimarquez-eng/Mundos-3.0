@@ -2,7 +2,12 @@
 // código, y lo que hacen. Gromak está en jefes-gromak.js, y Orvan (el de la Cripta), en jefes-velador.js.
 // `G` es el GestorEnemigos (enemigos.js), que los trata como a un enemigo más: fijarlos, herirlos, barra y sombras. Lo que
 // necesitan del mundo (el haz de los tótems, los cristales) está en `G.mundo`; lo que pasa se cuenta con `G.al.jefeSello`.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, float, vec3, vec4, uniform, positionLocal, positionView, normalView,
+  dFdx, dFdy, cross, dot, abs, normalize, pow, sin, clamp as clampTSL, mix, select,
+  materialColor, materialOpacity
+} from 'three/tsl';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { JEFES, CORAZA, parte, distanciaATramo, componerCancion, responder } from './jefes.js';
 import { crearGromak, iaGromak, morirGromak, despedirSecuaces } from './jefes-gromak.js';
@@ -227,25 +232,28 @@ function prepararRaigon(G, e, tipo, dur, n = 1) {
 // ===================================================================================================================
 const SEG = 74, LADOS = 12;
 function crearOndina() {
-  const g = new THREE.Group(), U = { uT: { value: 0 }, uCuaja: { value: 0 }, uFlash: { value: 0 } };
+  const g = new THREE.Group();
+  const U = { uT: uniform(0), uCuaja: uniform(0), uFlash: uniform(0) };
+  const ondinaOnda = (p) => sin(p.x.mul(3.1).add(sin(p.y.mul(2.3).sub(U.uT.mul(2.4))).mul(1.4)).add(p.z.mul(2.0)))
+    .mul(sin(p.y.mul(2.9).sub(U.uT.mul(3.6)).add(sin(p.z.mul(2.7).add(U.uT)).mul(1.3))));
   const agua = (extra = {}) => {
-    const m = new THREE.MeshStandardMaterial({ color: '#2b8fa6', roughness: 0.1, metalness: 0.05, transparent: true, opacity: 0.9, ...extra });
-    m.onBeforeCompile = s => {
-      Object.assign(s.uniforms, U);
-      s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vLoc;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvLoc = position;');
-      s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>
-varying vec3 vLoc; uniform float uT, uCuaja, uFlash;
-float ondinaOnda(vec3 p) { return sin(p.x * 3.1 + sin(p.y * 2.3 - uT * 2.4) * 1.4 + p.z * 2.0) * sin(p.y * 2.9 - uT * 3.6 + sin(p.z * 2.7 + uT) * 1.3); }`)
-        .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-vec3 cara = normalize(cross(dFdx(vViewPosition), dFdy(vViewPosition)));
-float rizo = ondinaOnda(vLoc * 1.6), rizo2 = ondinaOnda(vLoc.zxy * 2.7 + 4.0);
-normal = normalize(mix(normal + vec3(rizo, rizo2, 0.0) * 0.22, dot(cara, normal) < 0.0 ? -cara : cara, uCuaja * 0.85));`)
-        .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-float borde = pow(1.0 - clamp(abs(dot(normalize(vViewPosition), normal)), 0.0, 1.0), 2.6), vena = pow(clamp(1.0 - abs(rizo + rizo2) * 1.4, 0.0, 1.0), 5.0);
-diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.34, 0.62, 0.78), uCuaja * 0.85);
-diffuseColor.a = mix(diffuseColor.a * (0.72 + borde * 0.28), 1.0, uCuaja);
-totalEmissiveRadiance += vec3(0.30, 0.85, 1.0) * (borde * mix(0.75, 0.3, uCuaja) + vena * 0.22 * (1.0 - uCuaja)) + vec3(0.25, 0.6, 0.85) * uCuaja * (0.05 + 0.3 * vena) + vec3(0.8, 0.95, 1.0) * uFlash;`);
-    };
+    const m = new THREE.MeshStandardNodeMaterial({ color: '#2b8fa6', roughness: 0.1, metalness: 0.05, transparent: true, opacity: 0.9, ...extra });
+    const vLoc = positionLocal;
+    const caraRaw = normalize(cross(dFdx(positionView), dFdy(positionView)));
+    const rizo = ondinaOnda(vLoc.mul(1.6));
+    const rizo2 = ondinaOnda(vLoc.zxy.mul(2.7).add(4.0));
+    const cara = select(dot(caraRaw, normalView).lessThan(0.0), caraRaw.negate(), caraRaw);
+    const nPert = normalize(mix(normalView.add(vec3(rizo, rizo2, 0.0).mul(0.22)), cara, U.uCuaja.mul(0.85)));
+    m.normalNode = nPert;
+    const borde = pow(float(1.0).sub(clampTSL(abs(dot(normalize(positionView.negate()), nPert)), 0.0, 1.0)), 2.6);
+    const vena = pow(clampTSL(float(1.0).sub(abs(rizo.add(rizo2)).mul(1.4)), 0.0, 1.0), 5.0);
+    m.colorNode = mix(materialColor.rgb, vec3(0.34, 0.62, 0.78), U.uCuaja.mul(0.85));
+    m.opacityNode = mix(materialOpacity.mul(float(0.72).add(borde.mul(0.28))), 1.0, U.uCuaja);
+    m.emissiveNode = vec3(0.30, 0.85, 1.0).mul(borde.mul(mix(0.75, 0.3, U.uCuaja)).add(vena.mul(0.22).mul(float(1.0).sub(U.uCuaja))))
+      .add(vec3(0.25, 0.6, 0.85).mul(U.uCuaja).mul(float(0.05).add(vena.mul(0.3))))
+      .add(vec3(0.8, 0.95, 1.0).mul(U.uFlash));
+    m.uniforms = U;
+    m.userData.tslTipo = 'ondina-agua';
     return m;
   };
   const piel = agua(), aleta = agua({ side: THREE.DoubleSide, opacity: 0.62, color: '#5fd0dc' });

@@ -1,6 +1,6 @@
-# Mundos 3D · Creador y Visor de Escenarios
+# Mundos 3.0 · Creador y Visor de Escenarios (WebGPU)
 
-Editor y visor 3D profesional para diseñar, explorar y exportar **escenarios jugables** (RPG, aventura, rally, plataformas, fantasía, islas, cordilleras o complejos subterráneos) directamente en el navegador con **Three.js** y materiales PBR 2K de **Poly Haven**.
+Editor y visor 3D profesional para diseñar, explorar y exportar **escenarios jugables** (RPG, aventura, rally, plataformas, fantasía, islas, cordilleras o complejos subterráneos) directamente en el navegador con **Three.js (`WebGPURenderer` + TSL)** —con respaldo automático a `WebGLBackend` (WebGL2)— y materiales PBR 2K de **Poly Haven**.
 
 Incluye un **Modo Prueba interactivo** (a pie o en vehículo 4×4 con física real por superficie, puertas monumentales, portales de teletransporte, cofres del tesoro, monolitos/fuentes de bendición y linterna en cuevas), un **motor de vegetación con árboles `.glb` y 8 especies `EZ-Tree` con texturas fotográficas PBR 1K reales y variación orgánica aleatoria**, un **SDK físico reutilizable** y una **API completa** ([ver `docs/API.md`](docs/API.md)).
 
@@ -73,7 +73,7 @@ Todos los árboles individuales (`arbol`) y bosques (`bosque`) se renderizan med
   2. Materiales PBR 2K de **Poly Haven** (diffuse, normal, roughness, AO con caché IndexedDB y explorador completo integrado).
   3. Geometría orgánica, biseles y oclusión de contacto.
   4. Atmósfera física (`FogExp2`, perspectiva aérea y rayos volumétricos).
-  5. Tone mapping `ACESFilmic`, sombras en cascada (**CSM**), **UnrealBloom** y **SSAO** opcional según perfil (*Móvil*, *Equilibrado*, *Cinematográfico*).
+  5. Tone mapping `ACESFilmic`, sombras en cascada (**CSM**), **Bloom** y **SSAO** en **TSL** sobre **`THREE.RenderPipeline`** (WebGPU nativo con respaldo automático `WebGLBackend`) según perfil (*Móvil*, *Equilibrado*, *Cinematográfico*).
 - **Cielo y clima**: cielo dinámico con nubes animadas, sol HDR y estrellas nocturnas; cielo de fotos 360°; ciclo día/noche automático; lluvia, tormenta eléctrica, nieve, polvo, ceniza volcánica, luciérnagas y audio ambiental procedural.
 
 ### 6. Modo Prueba Interactivo (`🎮 Probar`) y Visor (`▶ Visor`)
@@ -117,16 +117,18 @@ Todos los árboles individuales (`arbol`) y bosques (`bosque`) se renderizan med
 | `js/api.js` | Fachada unificada **`window.MundoAPI`** expuesta en Editor y Visor. |
 | `js/escenario-core.js` | Núcleo puro (navegador y Node): terreno, biomas, pinceles, caminos, tipos de elementos, catálogo `CASAS_PUEBLO`, plantillas, serialización `.escenario.json`. |
 | `js/casas-pueblo-3d.js` | Constructor 3D de las 15 casas individuales del Creador de Pueblos (GLB con variantes y texturas PBR, cabañas artesanales de madera y arquitectura de piedra con cimiento). |
-| `js/escena-3d.js` | Motor de renderizado Three.js, registro de dibujos, iluminación, sombras y gestión de presupuesto WebGL. |
+| `js/motor-webgpu.js` | Arranque de `THREE.WebGPURenderer` (WebGPU nativo + respaldo automático `WebGLBackend`), detección de software rendering e info de GPU. |
+| `js/tsl-ayuda.js` | Utilidades compartidas de TSL (`three/tsl`): conversión a `NodeMaterial`, ruido, viento de follaje, desaturación fría y sprites instanciados. |
+| `js/escena-3d.js` | Motor de renderizado Three.js (`WebGPURenderer` + TSL), registro de dibujos, iluminación, sombras y gestión de presupuesto gráfico. |
 | `js/accidentes-geo.js` | Constructores 3D de cuevas, puertas PBR, puentes colgantes, cascadas, ríos con rápidos, lava/fumarolas, arcos, ruinas, fauna, portales, cofres, monolitos y molinos. |
 | `js/arboles-ez.js` | Motor procedural EZ-Tree (8 especies con texturas fotográficas PBR 1K en `assets/arboles/` + floración, 4 variantes de ramificación por especie y doble LOD). |
-| `js/vegetacion.js` | Instanciación GPU, LOD 3 niveles, impostores de 8 ángulos y viento para árboles `.glb` y `EZ-Tree`. |
+| `js/vegetacion.js` | Instanciación GPU, LOD 3 niveles, impostores de 8 ángulos y viento en TSL para árboles `.glb` y `EZ-Tree`. |
 | `js/unir-piezas.js` | Une las piezas quietas de cada objeto (puertas, cuevas, molinos…) que comparten material: menos órdenes de dibujo sin cambiar la imagen. |
 | `js/pradera.js` + `js/pradera-atlas.js` | Pradera orgánica con selección de especies automáticas (`praderaAuto`), flores en racimos, juncos y sotobosque. |
 | `js/matorral-desierto.js` + `js/saguaro.js` | Cactus y matorral del desierto con el atlas de fotos de `assets/desierto/`, y saguaro 3D con piel texturizada. |
-| `js/fotorrealismo.js` + `js/postprocesado.js` | 5 pilares de fotorrealismo, Poly Haven 2K, CSM, Bloom, SSAO y comparador dividido. |
+| `js/fotorrealismo.js` + `js/postprocesado.js` | 5 pilares de fotorrealismo, Poly Haven 2K, CSM, `RenderPipeline` con Bloom/SSAO en TSL y comparador dividido. |
 | `js/mundo-sdk.js` + `js/modo-prueba.js` | SDK físico/colisiones/triggers y controlador jugable a pie y en vehículo 4×4. |
-| `js/agua.js`, `js/cielo-dinamico.js`, `js/clima.js`, `js/audio-mundo.js` | Agua reflectante, cielo dinámico HDR, partículas climáticas y sonido procedural. |
+| `js/agua.js`, `js/cielo-dinamico.js`, `js/clima.js`, `js/audio-mundo.js` | Agua reflectante y orilla en TSL (`mar-oceanico.js` Ultra-Water TSL, `lago-wateryjs.js` WateryJS GPU), cielo dinámico HDR, clima (AllWeatherJS GPU en WebGPU nativo) y sonido procedural. |
 | `js/almacen.js` | Persistencia local en IndexedDB (escenarios y modelos `.glb`). |
 | `juego-25d.html` + `js/juego25d/juego.js` | Juego de plataformas 2.5D: bucle, reglas, cámara lateral, HUD y entrada (teclado, táctil y mando). |
 | `js/plataformas-25d.js` | Plantilla `plataformas_25d` (nivel *Valle del Robot*) y `extraerMundo2D()`, que convierte el escenario en el mundo 2D del juego (suelo, plataformas, agua, puentes y cuevas). |

@@ -1,5 +1,9 @@
 // Cuevas transitables multi-bóveda: arquitectura, suelos PBR, gotas, flora interior y puentes sobre abismo
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, float, uniform, uv, positionView, normalView,
+  abs, dot, normalize, pow, clamp as clampTSL, smoothstep, sin, cos
+} from 'three/tsl';
 import { geoRocaForma, materialRoca } from '../rocas.js';
 import { crearMaterialPolyHaven, asegurarUV2 } from '../fotorrealismo.js';
 import { E, clamp, prepararGeoDetalle, crearRnd, crearRuido3, piedraDeBioma, texturaBruma } from './comun.js';
@@ -1824,46 +1828,31 @@ export function crearCuevaReal(el, ctx) {
         const rTop = clamp(mBoca.halfW * 0.36, 0.9, 3.8);
         const rBot = clamp(mBoca.halfW * 0.68, 1.8, 7.2);
         const geoHaz = new THREE.CylinderGeometry(rTop, rBot, distHaz, 22, 1, true);
-        matHaz = new THREE.ShaderMaterial({
+        const uColorHaz = uniform(new THREE.Color('#fff2d6'));
+        const uOpacidadHaz = uniform(0.13);
+        const uTiempoRef = ctx && ctx.tiempoAgua ? ctx.tiempoAgua : { value: 0 };
+        const uTiempoHaz = uTiempoRef.isNode ? uTiempoRef : uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);
+        matHaz = new THREE.MeshBasicNodeMaterial({
           transparent: true,
           depthWrite: false,
           blending: THREE.AdditiveBlending,
           side: THREE.DoubleSide,
-          uniforms: {
-            uColor: { value: new THREE.Color('#fff2d6') },
-            uOpacidad: { value: 0.13 },
-            uTiempo: ctx && ctx.tiempoAgua ? ctx.tiempoAgua : { value: 0 }
-          },
-          vertexShader: `
-            varying vec2 vUv;
-            varying vec3 vNormalV;
-            varying vec3 vPosV;
-            void main() {
-              vUv = uv;
-              vec4 mv = modelViewMatrix * vec4(position, 1.0);
-              vPosV = mv.xyz;
-              vNormalV = normalize(normalMatrix * normal);
-              gl_Position = projectionMatrix * mv;
-            }
-          `,
-          fragmentShader: `
-            uniform vec3 uColor;
-            uniform float uOpacidad;
-            uniform float uTiempo;
-            varying vec2 vUv;
-            varying vec3 vNormalV;
-            varying vec3 vPosV;
-            void main() {
-              vec3 viewDir = normalize(-vPosV);
-              float borde = pow(clamp(abs(dot(normalize(vNormalV), viewDir)), 0.0, 1.0), 1.65);
-              float axial = smoothstep(0.0, 0.34, vUv.y) * smoothstep(1.0, 0.42, vUv.y);
-              float polvo = 0.84 + 0.16 * sin(vUv.x * 18.84 + uTiempo * 0.45) * cos(vUv.y * 10.0 - uTiempo * 0.32);
-              float a = borde * axial * polvo * uOpacidad;
-              if (a < 0.002) discard;
-              gl_FragColor = vec4(uColor, a);
-            }
-          `
+          toneMapped: false,
+          fog: false
         });
+        matHaz.colorNode = uColorHaz;
+        matHaz.opacityNode = Fn(() => {
+          const viewDir = normalize(positionView.negate());
+          const borde = pow(clampTSL(abs(dot(normalize(normalView), viewDir)), 0.0, 1.0), 1.65);
+          const vUv = uv();
+          const axial = smoothstep(0.0, 0.34, vUv.y).mul(smoothstep(1.0, 0.42, vUv.y));
+          const polvo = float(0.84).add(sin(vUv.x.mul(18.84).add(uTiempoHaz.mul(0.45))).mul(cos(vUv.y.mul(10.0).sub(uTiempoHaz.mul(0.32)))).mul(0.16));
+          const a = borde.mul(axial).mul(polvo).mul(uOpacidadHaz);
+          If(a.lessThan(0.002), () => { Discard(); });
+          return a;
+        })();
+        matHaz.uniforms = { uColor: uColorHaz, uOpacidad: uOpacidadHaz, uTiempo: uTiempoHaz };
+        matHaz.userData.tslTipo = 'cueva-haz-luz';
         const mallaHaz = new THREE.Mesh(geoHaz, matHaz);
         mallaHaz.position.copy(pIni).add(pFin).multiplyScalar(0.5);
         // En CylinderGeometry el eje +Y apunta de abajo hacia arriba (de pFin hacia pIni)

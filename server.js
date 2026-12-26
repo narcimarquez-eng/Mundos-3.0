@@ -49,7 +49,7 @@ app.use((req, res, next) => {
 app.get('/api/info', (_req, res) => {
   res.json({
     nombre: 'Mundos 3D · Creador y Visor de Escenarios',
-    versionAPI: '2.0.0',
+    versionAPI: '3.0.0',
     formato: core ? core.FORMATO : 'escenario-3d',
     versionFormato: core ? core.VERSION : 1,
     rutas: {
@@ -113,7 +113,7 @@ app.get('/api/arboles', (_req, res) => {
 app.get('/api/capacidades', (_req, res) => {
   if (!core) return res.status(503).json({ error: 'Núcleo no disponible' });
   res.json({
-    versionAPI: '2.0.0',
+    versionAPI: '3.0.0',
     formato: core.FORMATO,
     versionFormato: core.VERSION,
     opcionesPueblo: core.OPCIONES_PUEBLO || {},

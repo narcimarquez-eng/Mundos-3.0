@@ -4,7 +4,13 @@
 // Cada uno son ramas (láminas de assets/arboles/arbustos.webp, tools/preparar-arbustos.mjs) repartidas por su copa: de
 // cerca, unos 250 triángulos; a más de CERCA metros, unos 35. Un solo material. No chocan.
 // Cantidad: terreno.arbustos (0–1; sin definir = POR_DEFECTO; 0 = ninguno).
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, vec2, vec3, float, max, dot, sin, cos, log2, fract,
+  smoothstep, distance, dFdx, dFdy, uv, uniform, texture,
+  positionLocal, positionGeometry, cameraPosition
+} from 'three/tsl';
+import { normalSinGiroTSL, origenInstanciaTSL } from './tsl-ayuda.js';
 
 const E = window.Escenario;
 export const POR_DEFECTO = 0.5;
@@ -101,33 +107,44 @@ export function textura() {
   _tex.colorSpace = THREE.SRGBColorSpace; _tex.anisotropy = 4;
   return _tex;
 }
+export function opacidadFollajeTSL(tMap, uvCoord, tam = [1152.0, 768.0]) {
+  const s = tMap.sample(uvCoord);
+  const tArb = uvCoord.mul(vec2(tam[0], tam[1]));
+  const xArb = dFdx(tArb);
+  const yArb = dFdy(tArb);
+  const boost = float(1.0).add(max(0.0, log2(max(dot(xArb, xArb), dot(yArb, yArb))).mul(0.5)).mul(0.3));
+  return { color: s.rgb, alpha: s.a.mul(boost) };
+}
 export const GLSL_OPACIDAD = `#include <map_fragment>
       { vec2 tArb = vMapUv * vec2(1152.0, 768.0); vec2 xArb = dFdx(tArb), yArb = dFdy(tArb);
         diffuseColor.a *= 1.0 + 0.3 * max(0.0, 0.5 * log2(max(dot(xArb, xArb), dot(yArb, yArb)))); }`;
-// El azul del cielo, en la sombra, vuelve las hojas azuladas: se queda en gris verdoso, como en las copas de los árboles
-const LUZ_CIELO = `#include <lights_fragment_maps>
-  #if defined( RE_IndirectDiffuse ) && defined( USE_ENVMAP ) && defined( STANDARD )
-    iblIrradiance = mix(iblIrradiance, dot(iblIrradiance, vec3(0.2126, 0.7152, 0.0722)) * vec3(1.0, 1.02, 0.78), 0.85);
-  #endif`;
-const NORMAL_SIN_GIRO = THREE.ShaderChunk.normal_fragment_begin.replace('gl_FrontFacing ? 1.0 : - 1.0', '1.0');
-function crearMaterial(uTiempo, radio) {
-  const mat = new THREE.MeshStandardMaterial({ map: textura(), alphaTest: 0.42, side: THREE.DoubleSide, vertexColors: true, roughness: 0.86, metalness: 0, envMapIntensity: 0.8 });
-  mat.onBeforeCompile = sh => {
-    sh.uniforms.uTiempoArb = uTiempo; sh.uniforms.uRadioArb = { value: radio };
-    sh.vertexShader = 'uniform float uTiempoArb;\nuniform float uRadioArb;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
-      {
-        vec3 oArb = instanceMatrix[3].xyz;
-        float fArb = uTiempoArb * 1.35 + oArb.x * 0.23 + oArb.z * 0.19, hArb = max(0.0, transformed.y);
-        transformed.x += (sin(fArb) + 0.35 * sin(fArb * 3.1 + position.z * 4.0)) * 0.016 * hArb * hArb;
-        transformed.z += cos(fArb * 0.8) * 0.013 * hArb * hArb;
-        // al final se encogen, cada uno a su distancia
-        float lArb = distance(oArb.xz, cameraPosition.xz) + 14.0 * fract(sin(dot(oArb.xz, vec2(41.31, 17.77))) * 9137.31);
-        transformed *= 1.0 - smoothstep(uRadioArb - 12.0, uRadioArb, lArb);
-      }`);
-    // Al alejarse, las hojas se harían transparentes al reducir la lámina: se les devuelve opacidad
-    sh.fragmentShader = sh.fragmentShader.replace('#include <normal_fragment_begin>', NORMAL_SIN_GIRO).replace('#include <map_fragment>', GLSL_OPACIDAD).replace('#include <lights_fragment_maps>', LUZ_CIELO);
-  };
-  mat.customProgramCacheKey = () => 'arbustos-1';
+
+function crearMaterial(uTiempoRef, radio) {
+  const tex = textura();
+  const tMap = texture(tex);
+  const uTiempoArb = uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);
+  const uRadioArb = uniform(radio);
+  const mat = new THREE.MeshStandardNodeMaterial({
+    alphaTest: 0.42, side: THREE.DoubleSide, vertexColors: true,
+    roughness: 0.86, metalness: 0, envMapIntensity: 0.8
+  });
+  mat.positionNode = Fn(() => {
+    const oArb = origenInstanciaTSL();
+    const fArb = uTiempoArb.mul(1.35).add(oArb.x.mul(0.23)).add(oArb.z.mul(0.19));
+    const hArb = max(0.0, positionGeometry.y);
+    const h2 = hArb.mul(hArb);
+    const dx = sin(fArb).add(sin(fArb.mul(3.1).add(positionGeometry.z.mul(4.0))).mul(0.35)).mul(0.016).mul(h2);
+    const dz = cos(fArb.mul(0.8)).mul(0.013).mul(h2);
+    const lArb = distance(oArb.xz, cameraPosition.xz)
+      .add(fract(sin(dot(oArb.xz, vec2(41.31, 17.77))).mul(9137.31)).mul(14.0));
+    const escala = float(1.0).sub(smoothstep(uRadioArb.sub(12.0), uRadioArb, lArb));
+    return positionLocal.add(vec3(dx, 0.0, dz)).mul(escala);
+  })();
+  const op = opacidadFollajeTSL(tMap, uv());
+  mat.colorNode = op.color;
+  mat.opacityNode = op.alpha;
+  mat.normalNode = normalSinGiroTSL();
+  mat.userData.tslTipo = 'arbustos';
   return mat;
 }
 

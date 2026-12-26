@@ -3,7 +3,12 @@
 // (js/pradera-atlas.js): cuesta lo mismo con un personaje que con cincuenta. Se usa con escena.pisarHierba(quien, pos, opts).
 // Cada celda guarda un vector (hacia dónde cae la hierba) de largo 0 (de pie) a 1 (tumbada). La textura da la vuelta
 // (módulo LADO), así que al moverse la cámara no hay que desplazar nada: solo se borran las celdas que quedan lejos.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, float, vec2, vec3, uniform, texture,
+  modelWorldMatrix, referenceAttribute,
+  length, max, min, smoothstep
+} from 'three/tsl';
 
 export const LADO = 64, CELDAS = 128;
 const CEL = LADO / CELDAS, MITAD = CELDAS / 2 - 1;
@@ -15,6 +20,57 @@ const mod = v => ((v % CELDAS) + CELDAS) % CELDAS;
 // Lo mismo para las plantas (plantíos y plantas silvestres): sus materiales son compartidos, así que las huellas también.
 // js/pradera.js lo pone al día en cada fotograma; centro es la cámara.
 export const HUELLAS = { tex: { value: null }, viva: { value: 0 }, centro: { value: new THREE.Vector2() } };
+let _texHuellaNeutro = null;
+let _nodosHuellas = null;
+function nodosHuellas() {
+  if (_nodosHuellas) return _nodosHuellas;
+  if (!_texHuellaNeutro) {
+    _texHuellaNeutro = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
+    _texHuellaNeutro.needsUpdate = true;
+  }
+  const uTex = texture(HUELLAS.tex.value || _texHuellaNeutro);
+  const uCentro = uniform(new THREE.Vector2()).onFrameUpdate(() => HUELLAS.centro.value);
+  const uViva = uniform(0).onFrameUpdate(() => {
+    uTex.value = HUELLAS.tex.value || _texHuellaNeutro;
+    return HUELLAS.viva.value || 0;
+  });
+  _nodosHuellas = { uTex, uViva, uCentro };
+  return _nodosHuellas;
+}
+export function centroHuellasTSL() { return nodosHuellas().uCentro; }
+export function huellasTSL(posIn, uFlexPl) {
+  const { uTex, uViva, uCentro } = nodosHuellas();
+  return Fn((_, builder) => {
+    const pos = posIn.toVar();
+    If(uViva.greaterThan(0.5), () => {
+      const matH = (builder.object && builder.object.isInstancedMesh && builder.object.instanceMatrix)
+        ? modelWorldMatrix.mul(referenceAttribute('instanceMatrix', 'mat4'))
+        : modelWorldMatrix;
+      const gX = matH.element(0).xyz;
+      const gY = matH.element(1).xyz;
+      const gZ = matH.element(2).xyz;
+      const locH = gX.mul(pos.x).add(gY.mul(pos.y)).add(gZ.mul(pos.z)).toVar();
+      const donH = matH.element(3).xz.add(locH.xz.mul(0.6));
+      const disH = length(donH.sub(uCentro));
+      If(disH.lessThan(31.0), () => {
+        const pisRaw = uTex.sample(donH.div(64.0)).rg.mul(255.0).sub(128.0).div(127.0);
+        const pisH = pisRaw.mul(float(1.0).sub(smoothstep(27.0, 31.0, disH))).mul(uFlexPl);
+        const cuaH = min(1.0, length(pisH));
+        If(cuaH.greaterThan(0.02), () => {
+          const altH = max(locH.y, 0.0);
+          const flexH = smoothstep(0.0, 0.3, altH);
+          locH.y.subAssign(altH.mul(0.62).mul(cuaH).mul(flexH));
+          locH.x.addAssign(pisH.x.mul(altH).mul(0.7).mul(flexH));
+          locH.z.addAssign(pisH.y.mul(altH).mul(0.7).mul(flexH));
+          const invLen2 = float(1.0).div(max(gX.dot(gX), 1e-6));
+          pos.assign(vec3(locH.dot(gX), locH.dot(gY), locH.dot(gZ)).mul(invLen2));
+        });
+      });
+    });
+    return pos;
+  })();
+}
+
 export const GLSL_HUELLAS_DECL = 'uniform sampler2D uHuellas;\nuniform float uHuellasViva;\nuniform vec2 uHuellasCentro;\nuniform float uFlexPl;\n';
 // Va tras <begin_vertex>. Cada hoja se aparta según dónde cae (no solo según la raíz): se abre paso entre los helechos
 export const GLSL_HUELLAS = `

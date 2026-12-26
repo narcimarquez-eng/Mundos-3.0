@@ -1,7 +1,12 @@
 // La orilla del mar, común al agua clásica (js/agua.js) y al mar oceánico (js/mar-oceanico.js): mapa de hondura sacado
 // del terreno y olas pequeñas que rompen y corren hacia la arena. La arena mojada la pinta materialTerreno (js/suelos.js).
 // Todo es visual: el nivel del agua para la física sigue siendo plano.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, float, vec2, vec4, texture, uniform,
+  floor, fract, abs, min, max, clamp, mix, smoothstep, exp, sin, fwidth, length
+} from 'three/tsl';
+import { hash2TSL } from './tsl-ayuda.js';
 
 // Hondura (nivel − terreno) en cada punto de la rejilla del relieve, para leerla por píxel: la malla del agua es mucho más basta
 export function texturaHondura(esc) {
@@ -19,7 +24,11 @@ export function texturaHonda() { // una sola casilla de 60 m: mientras no haya m
   return t;
 }
 export function uniformesFondo() {
-  return { uFondo: { value: texturaHonda() }, uFondoRect: { value: new THREE.Vector4(-100, -100, 200, 1) }, uFondoFuera: { value: new THREE.Vector2(60, 250) } };
+  return {
+    uFondo: texture(texturaHonda()),
+    uFondoRect: uniform(new THREE.Vector4(-100, -100, 200, 1)),
+    uFondoFuera: uniform(new THREE.Vector2(60, 250))
+  };
 }
 // Pone el mapa de este escenario en los uniformes (y suelta el anterior)
 export function ponerFondo(u, esc) {
@@ -31,6 +40,73 @@ export function ponerFondo(u, esc) {
   u.uFondoFuera.value.set(60, Math.max(120, t.tam * 0.25)); // fuera del terreno, mar abierto (el borde manda hasta esa distancia)
 }
 
+// --- Funciones TSL de orilla (equivalentes a GLSL_FONDO y GLSL_OLAS) ---
+const ruidoPlTSL = Fn(([p]) => {
+  const i = floor(p);
+  const f = fract(p);
+  const u = f.mul(f).mul(float(3.0).sub(f.mul(2.0)));
+  const a = hash2TSL(i);
+  const b = hash2TSL(i.add(vec2(1.0, 0.0)));
+  const c = hash2TSL(i.add(vec2(0.0, 1.0)));
+  const d = hash2TSL(i.add(vec2(1.0, 1.0)));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+});
+
+export function faseOrillaTSL(xz, t) {
+  return t.mul(0.16).add(ruidoPlTSL(xz.mul(0.055)).mul(1.7));
+}
+
+export function vaivenOrillaTSL(xz, t) {
+  return float(0.05).mul(sin(float(6.2832).mul(faseOrillaTSL(xz, t).add(0.8))));
+}
+
+export function honduraEnTSL(xz, uFondoNode, uFondoRectNode, uFondoFueraNode) {
+  const uv = xz.sub(uFondoRectNode.xy).div(uFondoRectNode.z);
+  const uvt = uv.mul(uFondoRectNode.w).add(float(0.5).mul(float(1.0).sub(uFondoRectNode.w)));
+  const h = uFondoNode.sample(clamp(uvt, vec2(0.0), vec2(1.0))).r;
+  const fuera = max(max(uv.negate(), uv.sub(1.0)), vec2(0.0)).mul(uFondoRectNode.z);
+  const d = max(fuera.x, fuera.y);
+  return d.greaterThan(0.0).select(mix(h, max(h, uFondoFueraNode.x), smoothstep(0.0, uFondoFueraNode.y, d)), h);
+}
+
+// x: espuma (0–1); y: lomo de la ola (0–1), justo mar adentro del frente
+export function olasPlayaTSL(xz, h, t, uFondoNode, uFondoRectNode, uFondoFueraNode) {
+  return Fn(() => {
+    const res = vec2(0.0).toVar();
+    If(h.lessThanEqual(2.4).and(h.greaterThanEqual(-0.3)), () => {
+      const e = 2.0;
+      const gx = honduraEnTSL(xz.add(vec2(e, 0.0)), uFondoNode, uFondoRectNode, uFondoFueraNode)
+        .sub(honduraEnTSL(xz.sub(vec2(e, 0.0)), uFondoNode, uFondoRectNode, uFondoFueraNode));
+      const gz = honduraEnTSL(xz.add(vec2(0.0, e)), uFondoNode, uFondoRectNode, uFondoFueraNode)
+        .sub(honduraEnTSL(xz.sub(vec2(0.0, e)), uFondoNode, uFondoRectNode, uFondoFueraNode));
+      const g = vec2(gx, gz).div(2.0 * e);
+      const pend = length(g);
+      const d = max(h, 0.0).div(max(pend, 0.05));
+      const cerca = float(1.0).sub(smoothstep(6.0, 11.0, d)).mul(float(1.0).sub(smoothstep(0.35, 0.8, pend)));
+      If(cerca.greaterThanEqual(0.01), () => {
+        const f = d.div(4.8).add(faseOrillaTSL(xz, t)).add(ruidoPlTSL(xz.mul(0.42)).sub(0.5).mul(0.16));
+        const n = floor(f);
+        const q = f.sub(n);
+        const fuerza = smoothstep(0.22, 0.6, ruidoPlTSL(xz.mul(0.05).add(n.mul(17.3))));
+        const frente = exp(q.mul(-11.0));
+        const w = ruidoPlTSL(xz.mul(0.8).add(t.mul(0.05)));
+        const enc = float(1.0).sub(abs(ruidoPlTSL(xz.mul(1.9).add(w.mul(2.2))).mul(2.0).sub(1.0)));
+        const encaje = smoothstep(0.62, 0.95, enc).mul(exp(q.mul(-2.4)))
+          .add(smoothstep(0.8, 1.0, enc).mul(0.35).mul(exp(d.mul(-0.45))));
+        const rota = float(0.55).add(smoothstep(0.25, 0.6, ruidoPlTSL(xz.mul(3.1).sub(t.mul(0.2)))).mul(0.45));
+        const rompe = mix(1.0, 0.35, smoothstep(3.0, 8.0, d));
+        const filo = smoothstep(0.0, clamp(fwidth(f).mul(1.8), 0.03, 0.3), q);
+        const dq = q.sub(0.12).div(0.13);
+        const lomo = exp(dq.mul(dq).negate()).mul(fuerza).mul(cerca);
+        const esp = clamp(frente.mul(rota).add(encaje.mul(0.62)).mul(filo).mul(fuerza).mul(rompe).mul(cerca), 0.0, 1.0);
+        res.assign(vec2(esp, lomo));
+      });
+    });
+    return res;
+  })();
+}
+
+// Exportaciones GLSL conservadas por compatibilidad con test/orilla.test.js
 export const GLSL_FONDO = /* glsl */`
 uniform sampler2D uFondo;
 uniform vec4 uFondoRect;   // x0, z0, tamaño, (res-1)/res

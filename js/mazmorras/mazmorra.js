@@ -7,7 +7,10 @@
 //
 // Dentro del motor no hace falta montarla a mano: Escena3D.entrarMazmorra(elemento) la crea bajo el mapa, apaga el mundo de
 // fuera mientras la cámara esté dentro y deja que MundoSDK use sus choques (ver js/interiores.js).
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, float, vec2, vec3, vec4, uniform, uv, atan, length, sin, cos, smoothstep, select
+} from 'three/tsl';
 import { generarPlano, azar, ALTO_PISO } from './plano.js';
 import { Rejilla } from './rejilla.js';
 import { LuzHorneada, repartir, hornear, suavizar, crearPausa } from './luz.js';
@@ -175,15 +178,31 @@ export class Mazmorra {
   }
   _portal() { // el hueco luminoso por el que se sale
     const p = this.plano.objetos.find(o => o.t === 'portal'); if (!p) return;
-    const y = -this.plano.espacios[p.e].piso * ALTO_PISO, m = new THREE.Mesh(new THREE.PlaneGeometry(2.1, 3.3), new THREE.ShaderMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, uniforms: { uTiempo: this.mat.comunes.uTiempo, uColor: { value: new THREE.Vector3(...this.estilo.colores.portal) }, uFuerza: { value: 1 } },
-      vertexShader: 'varying vec2 v; void main(){ v = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-      fragmentShader: `precision highp float; varying vec2 v; uniform float uTiempo, uFuerza; uniform vec3 uColor;
-void main(){ vec2 p = (v - 0.5) * vec2(2.1, 3.3); float t = uTiempo, q = length(p * vec2(1.0, 0.7)), a = atan(p.y, p.x);
-float o = 0.5 + 0.5 * sin(a * 3.0 - q * 9.0 + t * 1.6) * cos(a * 2.0 + q * 5.0 - t); float arco = p.y > 0.65 ? length(vec2(p.x, p.y - 0.65) / vec2(1.05, 1.0)) : abs(p.x) / 1.05;
-gl_FragColor = vec4(uColor * (0.12 + 0.5 * o * o) * smoothstep(1.0, 0.7, arco) * 0.8 * uFuerza, 1.0);
-#include <tonemapping_fragment>
-#include <colorspace_fragment>
-}` }));
+    const y = -this.plano.espacios[p.e].piso * ALTO_PISO;
+    const uTiempoP = this.mat.comunes.uTiempo.isNode ? this.mat.comunes.uTiempo : uniform(this.mat.comunes.uTiempo.value || 0).onFrameUpdate(() => this.mat.comunes.uTiempo.value || 0);
+    const uColorP = uniform(new THREE.Vector3(...this.estilo.colores.portal));
+    const uFuerzaP = uniform(1);
+    const matPortal = new THREE.MeshBasicNodeMaterial({
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending, fog: false
+    });
+    matPortal.colorNode = Fn(() => {
+      const pp = uv().sub(0.5).mul(vec2(2.1, 3.3));
+      const t = uTiempoP;
+      const q = length(pp.mul(vec2(1.0, 0.7)));
+      const a = atan(pp.y, pp.x);
+      const o = sin(a.mul(3.0).sub(q.mul(9.0)).add(t.mul(1.6)))
+        .mul(cos(a.mul(2.0).add(q.mul(5.0)).sub(t))).mul(0.5).add(0.5);
+      const arco = select(
+        pp.y.greaterThan(0.65),
+        length(vec2(pp.x, pp.y.sub(0.65)).div(vec2(1.05, 1.0))),
+        pp.x.abs().div(1.05)
+      );
+      return uColorP.mul(float(0.12).add(o.mul(o).mul(0.5))).mul(smoothstep(1.0, 0.7, arco)).mul(0.8).mul(uFuerzaP);
+    })();
+    matPortal.uniforms = { uTiempo: uTiempoP, uColor: uColorP, uFuerza: uFuerzaP };
+    matPortal.userData.tslTipo = 'mazmorra-portal';
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(2.1, 3.3), matPortal);
     m.position.set(p.x, y + 1.65, p.z); m.rotation.y = (p.r || 0) * Math.PI / 180; m.renderOrder = 4; this.grupo.add(m); this.portal = { malla: m, x: p.x, y, z: p.z, r: p.r || 0, e: p.e };
   }
 

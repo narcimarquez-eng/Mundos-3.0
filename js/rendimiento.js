@@ -6,6 +6,7 @@
 import { crearMundo } from './runtime.js';
 import { NIVELES_PRUEBA, ORDEN, DESGLOSE, resumir, seguir, recomendar, calidadJuegos, paradas, informe } from './rendimiento-nucleo.js';
 import { guardarMedida } from './calidad-dispositivo.js';
+import { obtenerInfoGPU } from './motor-webgpu.js';
 
 const $ = id => document.getElementById(id), E = window.Escenario, A = window.Almacen, CLAVE = 'mundos.prueba-rendimiento';
 const qs = new URLSearchParams(location.search);
@@ -16,9 +17,8 @@ const ver = id => { for (const s of ['inicio', 'prueba', 'resultado']) $(s).hidd
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
 function equipo(renderer) {
-  let gpu = 'gráfica desconocida';
-  try { const gl = renderer.getContext(), x = gl.getExtension('WEBGL_debug_renderer_info'); gpu = String(gl.getParameter(x ? x.UNMASKED_RENDERER_WEBGL : gl.RENDERER)); } catch (e) { /* sin datos */ }
-  return `${gpu} · pantalla ${screen.width}×${screen.height} a ${Math.round((devicePixelRatio || 1) * 100) / 100}× · ${navigator.hardwareConcurrency || '?'} núcleos`;
+  const info = obtenerInfoGPU(renderer);
+  return `${info.api} · ${info.gpu} · pantalla ${screen.width}×${screen.height} a ${Math.round((devicePixelRatio || 1) * 100) / 100}× · ${navigator.hardwareConcurrency || '?'} núcleos`;
 }
 
 function aplicarNivel(escena, n) {

@@ -1,198 +1,86 @@
-import * as THREE from 'three';
-import { FullscreenQuad, rawPass } from '../engine/fullscreen.js';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, struct, float, int, uint, vec2, vec4, ivec2, uvec2,
+  uniform, texture, mrt, uv,
+  cos, sin, sqrt, log, exp, pow, tanh, atan, abs, floor, fract,
+  min, max, mix, clamp, length, bitAnd, bitXor, shiftRight
+} from 'three/tsl';
+import { maxAnisotropia, soportarFloatRT } from '../../../motor-webgpu.js';
+import { FullscreenQuad, tslPass } from '../engine/fullscreen.js';
 
-// Tessendorf FFT ocean: 4 cascades of 256² stacked in one 256×1024 atlas so every
-// IFFT stage is a single draw. Output per cascade (RGBA16F, mipmapped, repeat):
+// Tessendorf FFT ocean (TSL / WebGPU + WebGLBackend):
+// 4 cascades of 256² stacked in one 256×1024 atlas so every IFFT stage is a single draw.
+// Output per cascade (RGBA16F, mipmapped, repeat):
 //   displacement = (λDx, Dy, λDz, turbulence)   slope = (sx, sz, sx², sz²)
-// Slopes are divided out at full resolution so their mips give mean + second moment
-// (slope variance -> roughness, LEAN style).
 
 export const N = 256;
 const LOG_N = 8;
-// last cascade is the gravity-capillary detail layer; 12/2.1 is non-integer so tiles don't align
 export const CASCADE_LENGTHS = [600, 85, 12, 2.1];
 const G = 9.81;
-// surface tension / density (m³/s²): ω² = g·k + (σ/ρ)·k³
 const SIGMA_RHO = 7.4e-5;
-// ω is quantised to multiples of 2π/LOOP and time wraps at LOOP, so the sim loops
-// seamlessly and fp32 phase never degrades.
 const LOOP = 300;
+const PI = 3.14159265359;
+const H_TOTAL = N * CASCADE_LENGTHS.length;
 
-const COMMON = /* glsl */`
-precision highp float;
-precision highp int;
-#define N ${N}
-#define PI 3.14159265359
-#define G ${G.toFixed(2)}
-#define ST ${SIGMA_RHO.toExponential()}
-vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
-float omega(float k) { return sqrt(G * k + ST * k * k * k); }
-`;
+const PairVec4 = struct({ a: 'vec4', b: 'vec4' });
 
-const INIT_FRAG = COMMON + /* glsl */`
-uniform vec4 uSpecA[2]; // scale, angle, spreadBlend, swell
-uniform vec4 uSpecB[2]; // alpha, peakOmega, gamma, shortWavesFade
-uniform vec4 uLength;
-uniform vec4 uCut;      // c0 hi, c1 hi, c2 hi, -
-uniform float uCapFade; // short-wave fade for cascade 3 (cascades 0-2 use uSpecB.w)
-uniform uint uSeed;
-out vec4 outColor;
+const cmul = (a, b) => vec2(a.x.mul(b.x).sub(a.y.mul(b.y)), a.x.mul(b.y).add(a.y.mul(b.x)));
+const omega = (k) => sqrt(k.mul(G).add(k.mul(k).mul(k).mul(SIGMA_RHO)));
+const pack2 = (a, b) => vec2(a.x.sub(b.y), a.y.add(b.x));
 
-uvec2 pcg2d(uvec2 v) {
-  v = v * 1664525u + 1013904223u;
-  v.x += v.y * 1664525u; v.y += v.x * 1664525u;
-  v ^= v >> 16u;
-  v.x += v.y * 1664525u; v.y += v.x * 1664525u;
-  v ^= v >> 16u;
+const fetchNearest = (texNode, coord, w, h) => {
+  const cx = clamp(coord.x, int(0), int(w - 1));
+  const cy = clamp(coord.y, int(0), int(h - 1));
+  return texNode.sample(vec2(float(cx).add(0.5).div(w), float(cy).add(0.5).div(h))).level(0);
+};
+
+const pickVec4 = (v, idx) =>
+  idx.equal(0).select(v.x, idx.equal(1).select(v.y, idx.equal(2).select(v.z, v.w)));
+
+const pcg2d = Fn(([vIn]) => {
+  const v = vIn.toVar();
+  v.assign(v.mul(uint(1664525)).add(uint(1013904223)));
+  v.x.addAssign(v.y.mul(uint(1664525)));
+  v.y.addAssign(v.x.mul(uint(1664525)));
+  v.assign(bitXor(v, shiftRight(v, uint(16))));
+  v.x.addAssign(v.y.mul(uint(1664525)));
+  v.y.addAssign(v.x.mul(uint(1664525)));
+  v.assign(bitXor(v, shiftRight(v, uint(16))));
   return v;
-}
+});
 
-vec2 gauss(ivec2 id, int c) {
-  uvec2 h = pcg2d(uvec2(id) + uvec2(uint(c) * 7919u, uint(c) * 104729u) + uSeed);
-  float u1 = (float(h.x) + 1.0) / 4294967296.0;
-  float u2 = float(h.y) / 4294967296.0;
-  float r = sqrt(-2.0 * log(u1));
-  return r * vec2(cos(2.0 * PI * u2), sin(2.0 * PI * u2));
-}
+const jonswap = Fn(([w, a, b]) => {
+  const wp = b.y;
+  const sigma = w.lessThanEqual(wp).select(float(0.07), float(0.09));
+  const dw = w.sub(wp);
+  const sw = sigma.mul(wp);
+  const r = exp(dw.mul(dw).negate().div(sw.mul(sw).mul(2.0)));
+  const iw = float(1.0).div(max(w, 1e-6));
+  const iw5 = iw.mul(iw).mul(iw).mul(iw).mul(iw);
+  const q = wp.mul(iw);
+  const q4 = q.mul(q).mul(q).mul(q);
+  return a.x.mul(b.x).mul(G * G).mul(iw5).mul(exp(q4.mul(-1.25))).mul(pow(max(b.z, 1e-5), r));
+});
 
-float jonswap(float w, vec4 a, vec4 b) {
-  float wp = b.y;
-  float sigma = w <= wp ? 0.07 : 0.09;
-  float r = exp(-(w - wp) * (w - wp) / (2.0 * sigma * sigma * wp * wp));
-  float iw = 1.0 / w;
-  float q = wp * iw;
-  return a.x * b.x * G * G * iw * iw * iw * iw * iw * exp(-1.25 * q * q * q * q) * pow(b.z, r);
-}
+const normalisation = Fn(([s]) => {
+  const s2 = s.mul(s);
+  const s3 = s2.mul(s);
+  const s4 = s3.mul(s);
+  const low = s4.mul(-0.000564).add(s3.mul(0.00776)).sub(s2.mul(0.044)).add(s.mul(0.192)).add(0.163);
+  const high = s4.mul(-4.80e-08).add(s3.mul(1.07e-05)).sub(s2.mul(9.53e-04)).add(s.mul(5.90e-02)).add(3.93e-01);
+  return s.lessThan(5.0).select(low, high);
+});
 
-float normalisation(float s) {
-  float s2 = s * s, s3 = s2 * s, s4 = s3 * s;
-  if (s < 5.0) return -0.000564 * s4 + 0.00776 * s3 - 0.044 * s2 + 0.192 * s + 0.163;
-  return -4.80e-08 * s4 + 1.07e-05 * s3 - 9.53e-04 * s2 + 5.90e-02 * s + 3.93e-01;
-}
-
-float directional(float theta, float w, vec4 a, vec4 b) {
-  float x = w / b.y;
-  float s = x > 1.0 ? 9.77 * pow(x, -2.5) : 6.97 * pow(x, 5.0);
-  s += 16.0 * tanh(min(x, 20.0)) * a.w * a.w;
-  float t = theta - a.y;
-  float cosine2s = normalisation(s) * pow(abs(cos(0.5 * t)), 2.0 * s);
-  return mix(2.0 / PI * cos(t) * cos(t), cosine2s, a.z);
-}
-
-vec2 h0(ivec2 id, int c) {
-  float L = uLength[c];
-  float dk = 2.0 * PI / L;
-  vec2 k = vec2(id - N / 2) * dk;
-  float kl = length(k);
-  float lo = c == 0 ? 1e-4 : uCut[c - 1];
-  float hi = c == 3 ? 1e4 : uCut[c];
-  if (kl < lo || kl > hi) return vec2(0.0);
-  float w = omega(kl);
-  float dwdk = (G + 3.0 * ST * kl * kl) / (2.0 * w);
-  float theta = atan(k.y, k.x);
-  float S = 0.0;
-  for (int i = 0; i < 2; i++) {
-    if (uSpecA[i].x <= 0.0) continue;
-    float fade = c == 3 ? uCapFade : uSpecB[i].w;
-    S += jonswap(w, uSpecA[i], uSpecB[i]) * directional(theta, w, uSpecA[i], uSpecB[i])
-       * exp(-fade * fade * kl * kl);
-  }
-  return gauss(id, c) * sqrt(2.0 * S * dwdk / kl * dk * dk);
-}
-
-void main() {
-  ivec2 p = ivec2(gl_FragCoord.xy);
-  int c = p.y / N;
-  ivec2 id = ivec2(p.x, p.y - c * N);
-  vec2 a = h0(id, c);
-  vec2 b = h0((N - id) % N, c);
-  outColor = vec4(a, b.x, -b.y); // h0(k), conj(h0(-k))
-}`;
-
-const EVOLVE_FRAG = COMMON + /* glsl */`
-uniform highp sampler2D uH0;
-uniform vec4 uLength;
-uniform float uTime;
-layout(location = 0) out vec4 out0;
-layout(location = 1) out vec4 out1;
-
-// two real fields packed as one complex spectrum: IFFT(A + iB) = a + ib
-vec2 pack2(vec2 a, vec2 b) { return vec2(a.x - b.y, a.y + b.x); }
-
-void main() {
-  ivec2 p = ivec2(gl_FragCoord.xy);
-  int c = p.y / N;
-  vec2 k = vec2(ivec2(p.x, p.y - c * N) - N / 2) * (2.0 * PI / uLength[c]);
-  float kl = length(k);
-  float ik = kl > 1e-6 ? 1.0 / kl : 0.0;
-  const float W0 = 2.0 * PI / ${LOOP.toFixed(1)};
-  // ω = n·W0; phase reduced to [0, 2π) before sin/cos (the capillary cascade reaches ω ≈ 130)
-  float ph = 2.0 * PI * fract(floor(omega(kl) / W0) * (uTime / ${LOOP.toFixed(1)}));
-  vec2 e = vec2(cos(ph), sin(ph));
-  vec4 h0 = texelFetch(uH0, p, 0);
-  vec2 h = cmul(h0.xy, e) + cmul(h0.zw, vec2(e.x, -e.y));
-  vec2 ih = vec2(-h.y, h.x);
-
-  vec2 dx = ih * k.x * ik, dz = ih * k.y * ik;
-  vec2 dxdx = -h * k.x * k.x * ik, dzdz = -h * k.y * k.y * ik, dxdz = -h * k.x * k.y * ik;
-  vec2 dydx = ih * k.x, dydz = ih * k.y;
-
-  out0 = vec4(pack2(dx, dz), pack2(h, dxdz));
-  out1 = vec4(pack2(dydx, dydz), pack2(dxdx, dzdz));
-}`;
-
-// Stockham radix-2 inverse FFT stage (e^{+i}); verified against a naive DFT.
-const FFT_FRAG = COMMON + /* glsl */`
-uniform highp sampler2D uIn0;
-uniform highp sampler2D uIn1;
-uniform int uSub;      // sub-transform size 2..N
-uniform int uVertical;
-layout(location = 0) out vec4 out0;
-layout(location = 1) out vec4 out1;
-
-void main() {
-  ivec2 p = ivec2(gl_FragCoord.xy);
-  int i = uVertical == 1 ? p.y % N : p.x;
-  int hs = uSub >> 1;
-  int e = (i / uSub) * hs + (i & (hs - 1));
-  ivec2 pe, po;
-  if (uVertical == 1) { int base = p.y - i; pe = ivec2(p.x, base + e); po = ivec2(p.x, base + e + N / 2); }
-  else { pe = ivec2(e, p.y); po = ivec2(e + N / 2, p.y); }
-  float a = 2.0 * PI * float(i & (uSub - 1)) / float(uSub);
-  vec2 tw = vec2(cos(a), sin(a));
-  vec4 e0 = texelFetch(uIn0, pe, 0), o0 = texelFetch(uIn0, po, 0);
-  vec4 e1 = texelFetch(uIn1, pe, 0), o1 = texelFetch(uIn1, po, 0);
-  out0 = vec4(e0.xy + cmul(tw, o0.xy), e0.zw + cmul(tw, o0.zw));
-  out1 = vec4(e1.xy + cmul(tw, o1.xy), e1.zw + cmul(tw, o1.zw));
-}`;
-
-const ASSEMBLE_FRAG = COMMON + /* glsl */`
-uniform highp sampler2D uIn0;
-uniform highp sampler2D uIn1;
-uniform sampler2D uPrev;
-uniform int uCascade;
-uniform float uLambda;
-uniform float uDt;
-uniform float uFoamRecovery;
-layout(location = 0) out vec4 outDisp;
-layout(location = 1) out vec4 outSlope;
-
-void main() {
-  ivec2 id = ivec2(gl_FragCoord.xy);
-  ivec2 p = id + ivec2(0, uCascade * N);
-  // undo the centred-k frequency shift
-  float s = ((id.x + id.y) & 1) == 0 ? 1.0 : -1.0;
-  vec4 a = texelFetch(uIn0, p, 0) * s; // Dx, Dz, Dy, Dxz
-  vec4 b = texelFetch(uIn1, p, 0) * s; // Dyx, Dyz, Dxx, Dzz
-  float dxx = uLambda * b.z, dzz = uLambda * b.w, dxz = uLambda * a.w;
-  float jac = (1.0 + dxx) * (1.0 + dzz) - dxz * dxz;
-  vec2 slope = b.xy / max(vec2(1.0 + dxx, 1.0 + dzz), vec2(0.2));
-  float prev = texelFetch(uPrev, id, 0).w;
-  // foam follows the jacobian down instantly and recovers at a dt-based rate
-  float turb = min(jac, prev + uDt * uFoamRecovery / max(jac, 0.5));
-  outDisp = vec4(uLambda * a.x, a.z, uLambda * a.y, turb);
-  outSlope = vec4(slope, slope * slope);
-}`;
+const directional = Fn(([theta, w, a, b]) => {
+  const x = w.div(max(b.y, 1e-6));
+  const sBase = x.greaterThan(1.0).select(pow(max(x, 1e-5), -2.5).mul(9.77), pow(max(x, 1e-5), 5.0).mul(6.97));
+  const s = sBase.add(tanh(min(x, 20.0)).mul(16.0).mul(a.w).mul(a.w));
+  const t = theta.sub(a.y);
+  const cHalf = max(abs(cos(t.mul(0.5))), 1e-6);
+  const cosine2s = normalisation(s).mul(pow(cHalf, s.mul(2.0)));
+  const cT = cos(t);
+  return mix(cT.mul(cT).mul(2.0 / PI), cosine2s, a.z);
+});
 
 function jonswapParams(windSpeed, fetchKm) {
   const fetch = fetchKm * 1000;
@@ -210,9 +98,6 @@ export const defaultOceanParams = () => ({
   windSwell: 0.25,
   gamma: 3.3,
   shortWavesFade: 0.04,
-  // cascade 3 only (calibration knob): 0.004 is the bare capillary spectrum, but its
-  // mean square slope (0.145) is 3x Cox-Munk for the whole sea and turns the water to
-  // brushed metal; 0.08 keeps fine ripples up close and the water glossy
   capillaryFade: 0.08,
   waveScale: 1,
   swellScale: 0.7,
@@ -233,52 +118,232 @@ export class OceanSim {
     this.dirty = true;
     this.parity = 0;
 
+    const floatOk = soportarFloatRT(renderer);
     const fft = {
-      type: THREE.FloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
-      depthBuffer: false, generateMipmaps: false,
+      type: floatOk ? THREE.FloatType : THREE.HalfFloatType,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      depthBuffer: false,
+      generateMipmaps: false,
     };
-    const H = N * CASCADE_LENGTHS.length;
-    this.h0RT = new THREE.WebGLRenderTarget(N, H, fft);
-    // the 16 IFFT stages are bandwidth-bound; fp16 halves that, and its ~1e-3 relative
-    // error is about a millimetre of displacement on the largest cascade
+    this.h0RT = new THREE.RenderTarget(N, H_TOTAL, fft);
+
     const half = { ...fft, type: THREE.HalfFloatType, count: 2 };
-    this.ping = new THREE.WebGLRenderTarget(N, H, half);
-    this.pong = new THREE.WebGLRenderTarget(N, H, half);
+    this.ping = new THREE.RenderTarget(N, H_TOTAL, half);
+    this.pong = new THREE.RenderTarget(N, H_TOTAL, half);
+    this.ping.textures[0].name = 'out0';
+    this.ping.textures[1].name = 'out1';
+    this.pong.textures[0].name = 'out0';
+    this.pong.textures[1].name = 'out1';
 
-    const out = {
-      type: THREE.HalfFloatType, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
-      wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping, generateMipmaps: true,
-      anisotropy: renderer.capabilities.getMaxAnisotropy(), depthBuffer: false, count: 2,
+    const outOpts = {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearMipmapLinearFilter,
+      magFilter: THREE.LinearFilter,
+      wrapS: THREE.RepeatWrapping,
+      wrapT: THREE.RepeatWrapping,
+      generateMipmaps: true,
+      anisotropy: maxAnisotropia(renderer, 4),
+      depthBuffer: false,
+      count: 2,
     };
-    this.out = CASCADE_LENGTHS.map(() => [new THREE.WebGLRenderTarget(N, N, out), new THREE.WebGLRenderTarget(N, N, out)]);
+    this.out = CASCADE_LENGTHS.map(() => {
+      const a = new THREE.RenderTarget(N, N, outOpts);
+      const b = new THREE.RenderTarget(N, N, outOpts);
+      a.textures[0].name = 'outDisp';
+      a.textures[1].name = 'outSlope';
+      b.textures[0].name = 'outDisp';
+      b.textures[1].name = 'outSlope';
+      return [a, b];
+    });
 
-    // turbulence starts at 1 (no foam)
-    const prevClear = renderer.getClearColor(new THREE.Color()), prevAlpha = renderer.getClearAlpha();
-    renderer.setClearColor(0x000000, 1);
-    for (const pair of this.out) for (const rt of pair) { renderer.setRenderTarget(rt); renderer.clear(true, false, false); }
-    renderer.setClearColor(prevClear, prevAlpha);
+    // Clear initial targets cleanly on both WebGPU and WebGLBackend
+    const prevClear = renderer.getClearColor ? renderer.getClearColor(new THREE.Color()) : new THREE.Color(0x000000);
+    const prevAlpha = renderer.getClearAlpha ? renderer.getClearAlpha() : 1;
+    if (renderer.setClearColor) renderer.setClearColor(0x000000, 1);
+    for (const pair of this.out) {
+      for (const rt of pair) {
+        renderer.setRenderTarget(rt);
+        renderer.clear(true, false, false);
+      }
+    }
+    if (renderer.setClearColor) renderer.setClearColor(prevClear, prevAlpha);
     renderer.setRenderTarget(null);
 
     const lengths = new THREE.Vector4(...CASCADE_LENGTHS);
-    this.initMat = rawPass(INIT_FRAG, {
-      uSpecA: { value: [new THREE.Vector4(), new THREE.Vector4()] },
-      uSpecB: { value: [new THREE.Vector4(), new THREE.Vector4()] },
-      uLength: { value: lengths },
-      // cascade c owns [cut[c-1], cut[c]); each cut sits at 6 fundamentals of the next cascade
-      uCut: { value: new THREE.Vector4(...CASCADE_LENGTHS.slice(1).map((L) => (2 * Math.PI / L) * 6), 0) },
-      uCapFade: { value: 0 },
-      uSeed: { value: 1337 },
+    const cutVec = new THREE.Vector4(...CASCADE_LENGTHS.slice(1).map((L) => (2 * Math.PI / L) * 6), 0);
+
+    // --- Pass 1: Spectrum Initialization (h0RT) ---
+    this.uSpecA0 = uniform(new THREE.Vector4());
+    this.uSpecA1 = uniform(new THREE.Vector4());
+    this.uSpecB0 = uniform(new THREE.Vector4());
+    this.uSpecB1 = uniform(new THREE.Vector4());
+    this.uLength = uniform(lengths);
+    this.uCut = uniform(cutVec);
+    this.uCapFade = uniform(0);
+    this.uSeed = uniform(1337, 'uint');
+
+    const h0At = Fn(([id, c]) => {
+      const res = vec2(0.0).toVar();
+      const L = pickVec4(this.uLength, c);
+      const dk = float(2.0 * PI).div(L);
+      const k = vec2(float(id.x.sub(N / 2)), float(id.y.sub(N / 2))).mul(dk);
+      const kl = length(k);
+      const lo = c.equal(0).select(float(1e-4), pickVec4(this.uCut, c.sub(1)));
+      const hi = c.equal(3).select(float(1e4), pickVec4(this.uCut, c));
+      If(kl.greaterThanEqual(lo).and(kl.lessThanEqual(hi)), () => {
+        const w = omega(kl);
+        const dwdk = float(G).add(kl.mul(kl).mul(3.0 * SIGMA_RHO)).div(w.mul(2.0));
+        const theta = atan(k.y, k.x);
+        const S = float(0.0).toVar();
+        const addSpec = (sA, sB) => {
+          If(sA.x.greaterThan(0.0), () => {
+            const fade = c.equal(3).select(this.uCapFade, sB.w);
+            S.addAssign(
+              jonswap(w, sA, sB)
+                .mul(directional(theta, w, sA, sB))
+                .mul(exp(fade.mul(fade).mul(kl).mul(kl).negate()))
+            );
+          });
+        };
+        addSpec(this.uSpecA0, this.uSpecB0);
+        addSpec(this.uSpecA1, this.uSpecB1);
+        const cu = uint(c);
+        const seedVec = uvec2(uint(id.x), uint(id.y))
+          .add(uvec2(cu.mul(uint(7919)), cu.mul(uint(104729))))
+          .add(uvec2(this.uSeed, this.uSeed));
+        const h = pcg2d(seedVec);
+        const u1 = max(float(h.x).add(1.0).div(4294967296.0), 1e-7);
+        const u2 = float(h.y).add(1.0).div(4294967296.0);
+        const r = sqrt(log(u1).mul(-2.0));
+        const g = vec2(cos(u2.mul(2.0 * PI)), sin(u2.mul(2.0 * PI))).mul(r);
+        res.assign(g.mul(sqrt(S.mul(2.0).mul(dwdk).div(max(kl, 1e-6)).mul(dk).mul(dk))));
+      });
+      return res;
     });
-    this.evolveMat = rawPass(EVOLVE_FRAG, {
-      uH0: { value: this.h0RT.texture }, uLength: { value: lengths }, uTime: { value: 0 },
-    });
-    this.fftMat = rawPass(FFT_FRAG, {
-      uIn0: { value: null }, uIn1: { value: null }, uSub: { value: 2 }, uVertical: { value: 0 },
-    });
-    this.assembleMat = rawPass(ASSEMBLE_FRAG, {
-      uIn0: { value: null }, uIn1: { value: null }, uPrev: { value: null },
-      uCascade: { value: 0 }, uLambda: { value: 1 }, uDt: { value: 0 }, uFoamRecovery: { value: 0.45 },
-    });
+
+    const initFrag = Fn(() => {
+      const p = ivec2(
+        clamp(floor(uv().x.mul(N)).toInt(), int(0), int(N - 1)),
+        clamp(floor(uv().y.mul(H_TOTAL)).toInt(), int(0), int(H_TOTAL - 1))
+      );
+      const c = p.y.div(int(N));
+      const id = ivec2(p.x, p.y.sub(c.mul(int(N))));
+      const negId = ivec2(bitAnd(int(N).sub(id.x), int(N - 1)), bitAnd(int(N).sub(id.y), int(N - 1)));
+      const a = h0At(id, c);
+      const b = h0At(negId, c);
+      return vec4(a, b.x, b.y.negate());
+    })();
+    this.initMat = tslPass(initFrag);
+
+    // --- Pass 2: Time Evolution (ping MRT: out0, out1) ---
+    this.uH0 = texture(this.h0RT.texture);
+    this.uTime = uniform(0);
+
+    const evolvePair = Fn(() => {
+      const p = ivec2(
+        clamp(floor(uv().x.mul(N)).toInt(), int(0), int(N - 1)),
+        clamp(floor(uv().y.mul(H_TOTAL)).toInt(), int(0), int(H_TOTAL - 1))
+      );
+      const c = p.y.div(int(N));
+      const L = pickVec4(this.uLength, c);
+      const k = vec2(float(p.x.sub(N / 2)), float(p.y.sub(c.mul(int(N))).sub(N / 2))).mul(float(2.0 * PI).div(L));
+      const kl = length(k);
+      const ik = kl.greaterThan(1e-6).select(float(1.0).div(max(kl, 1e-6)), float(0.0));
+      const W0 = 2.0 * PI / LOOP;
+      const ph = fract(floor(omega(kl).div(W0)).mul(this.uTime.div(LOOP))).mul(2.0 * PI);
+      const e = vec2(cos(ph), sin(ph));
+      const h0 = fetchNearest(this.uH0, p, N, H_TOTAL);
+      const h = cmul(h0.xy, e).add(cmul(h0.zw, vec2(e.x, e.y.negate())));
+      const ih = vec2(h.y.negate(), h.x);
+
+      const dx = ih.mul(k.x.mul(ik));
+      const dz = ih.mul(k.y.mul(ik));
+      const dxdx = h.negate().mul(k.x.mul(k.x).mul(ik));
+      const dzdz = h.negate().mul(k.y.mul(k.y).mul(ik));
+      const dxdz = h.negate().mul(k.x.mul(k.y).mul(ik));
+      const dydx = ih.mul(k.x);
+      const dydz = ih.mul(k.y);
+
+      return PairVec4(
+        vec4(pack2(dx, dz), pack2(h, dxdz)),
+        vec4(pack2(dydx, dydz), pack2(dxdx, dzdz))
+      );
+    })();
+    this.evolveMat = tslPass(mrt({
+      out0: evolvePair.get('a'),
+      out1: evolvePair.get('b'),
+    }));
+
+    // --- Pass 3: Stockham radix-2 IFFT (ping <-> pong MRT: out0, out1) ---
+    this.uFftIn0 = texture(this.ping.textures[0]);
+    this.uFftIn1 = texture(this.ping.textures[1]);
+    this.uSub = uniform(2, 'int');
+    this.uVertical = uniform(0, 'int');
+
+    const fftPair = Fn(() => {
+      const p = ivec2(
+        clamp(floor(uv().x.mul(N)).toInt(), int(0), int(N - 1)),
+        clamp(floor(uv().y.mul(H_TOTAL)).toInt(), int(0), int(H_TOTAL - 1))
+      );
+      const isVert = this.uVertical.equal(int(1));
+      const idx = isVert.select(bitAnd(p.y, int(N - 1)), p.x);
+      const hs = shiftRight(this.uSub, int(1));
+      const e = idx.div(this.uSub).mul(hs).add(bitAnd(idx, hs.sub(int(1))));
+      const base = p.y.sub(idx);
+      const pe = ivec2(isVert.select(p.x, e), isVert.select(base.add(e), p.y));
+      const po = ivec2(isVert.select(p.x, e.add(int(N / 2))), isVert.select(base.add(e).add(int(N / 2)), p.y));
+      const a = float(bitAnd(idx, this.uSub.sub(int(1)))).div(float(this.uSub)).mul(2.0 * PI);
+      const tw = vec2(cos(a), sin(a));
+      const e0 = fetchNearest(this.uFftIn0, pe, N, H_TOTAL);
+      const o0 = fetchNearest(this.uFftIn0, po, N, H_TOTAL);
+      const e1 = fetchNearest(this.uFftIn1, pe, N, H_TOTAL);
+      const o1 = fetchNearest(this.uFftIn1, po, N, H_TOTAL);
+      return PairVec4(
+        vec4(e0.xy.add(cmul(tw, o0.xy)), e0.zw.add(cmul(tw, o0.zw))),
+        vec4(e1.xy.add(cmul(tw, o1.xy)), e1.zw.add(cmul(tw, o1.zw)))
+      );
+    })();
+    this.fftMat = tslPass(mrt({
+      out0: fftPair.get('a'),
+      out1: fftPair.get('b'),
+    }));
+
+    // --- Pass 4: Assemble Displacement & Slope per cascade (MRT: outDisp, outSlope) ---
+    this.uAsmIn0 = texture(this.ping.textures[0]);
+    this.uAsmIn1 = texture(this.ping.textures[1]);
+    this.uPrev = texture(this.out[0][0].textures[0]);
+    this.uCascade = uniform(0, 'int');
+    this.uLambda = uniform(1.0);
+    this.uDt = uniform(0.0);
+    this.uFoamRecovery = uniform(0.45);
+
+    const asmPair = Fn(() => {
+      const id = ivec2(
+        clamp(floor(uv().x.mul(N)).toInt(), int(0), int(N - 1)),
+        clamp(floor(uv().y.mul(N)).toInt(), int(0), int(N - 1))
+      );
+      const p = ivec2(id.x, id.y.add(this.uCascade.mul(int(N))));
+      const s = bitAnd(id.x.add(id.y), int(1)).equal(int(0)).select(float(1.0), float(-1.0));
+      const a = fetchNearest(this.uAsmIn0, p, N, H_TOTAL).mul(s);
+      const b = fetchNearest(this.uAsmIn1, p, N, H_TOTAL).mul(s);
+      const dxx = this.uLambda.mul(b.z);
+      const dzz = this.uLambda.mul(b.w);
+      const dxz = this.uLambda.mul(a.w);
+      const jac = float(1.0).add(dxx).mul(float(1.0).add(dzz)).sub(dxz.mul(dxz));
+      const slope = b.xy.div(max(vec2(float(1.0).add(dxx), float(1.0).add(dzz)), vec2(0.2)));
+      const prev = fetchNearest(this.uPrev, id, N, N).w;
+      const turb = min(jac, prev.add(this.uDt.mul(this.uFoamRecovery).div(max(jac, 0.5))));
+      return PairVec4(
+        vec4(this.uLambda.mul(a.x), a.z, this.uLambda.mul(a.y), turb),
+        vec4(slope, slope.mul(slope))
+      );
+    })();
+    this.assembleMat = tslPass(mrt({
+      outDisp: asmPair.get('a'),
+      outSlope: asmPair.get('b'),
+    }));
+
     this.quad = new FullscreenQuad(this.initMat);
 
     this.lengths = CASCADE_LENGTHS;
@@ -287,15 +352,15 @@ export class OceanSim {
   }
 
   updateSpectrum() {
-    const p = this.params, u = this.initMat.uniforms;
+    const p = this.params;
     const wind = jonswapParams(p.windSpeed, p.fetchKm);
     const swell = jonswapParams(p.swellWindSpeed, p.swellFetchKm);
     const rad = THREE.MathUtils.degToRad;
-    u.uSpecA.value[0].set(p.waveScale, rad(p.windDirection), p.spreadBlend, p.windSwell);
-    u.uSpecB.value[0].set(wind.alpha, wind.peakOmega, p.gamma, p.shortWavesFade);
-    u.uSpecA.value[1].set(p.swellScale * p.waveScale, rad(p.swellDirection), 1, p.swellSwell);
-    u.uSpecB.value[1].set(swell.alpha, swell.peakOmega, p.gamma, p.shortWavesFade);
-    u.uCapFade.value = p.capillaryFade;
+    this.uSpecA0.value.set(p.waveScale, rad(p.windDirection), p.spreadBlend, p.windSwell);
+    this.uSpecB0.value.set(wind.alpha, wind.peakOmega, p.gamma, p.shortWavesFade);
+    this.uSpecA1.value.set(p.swellScale * p.waveScale, rad(p.swellDirection), 1, p.swellSwell);
+    this.uSpecB1.value.set(swell.alpha, swell.peakOmega, p.gamma, p.shortWavesFade);
+    this.uCapFade.value = p.capillaryFade;
     this.quad.material = this.initMat;
     this.quad.render(this.renderer, this.h0RT);
     this.dirty = false;
@@ -309,37 +374,35 @@ export class OceanSim {
     this.time = (this.time + dt) % LOOP;
     const r = this.renderer, q = this.quad;
 
-    this.evolveMat.uniforms.uTime.value = this.time;
+    this.uTime.value = this.time;
     q.material = this.evolveMat;
     q.render(r, this.ping);
 
     timer?.begin('sim.fft');
     let src = this.ping, dst = this.pong;
-    const fu = this.fftMat.uniforms;
     q.material = this.fftMat;
     for (let dir = 0; dir < 2; dir++) {
-      fu.uVertical.value = dir;
+      this.uVertical.value = dir;
       for (let s = 1; s <= LOG_N; s++) {
-        fu.uSub.value = 1 << s;
-        fu.uIn0.value = src.textures[0];
-        fu.uIn1.value = src.textures[1];
+        this.uSub.value = 1 << s;
+        this.uFftIn0.value = src.textures[0];
+        this.uFftIn1.value = src.textures[1];
         q.render(r, dst);
         [src, dst] = [dst, src];
       }
     }
 
     timer?.begin('sim.assemble');
-    const au = this.assembleMat.uniforms;
-    au.uIn0.value = src.textures[0];
-    au.uIn1.value = src.textures[1];
-    au.uLambda.value = p.choppiness;
-    au.uDt.value = dt;
-    au.uFoamRecovery.value = p.foamRecovery;
+    this.uAsmIn0.value = src.textures[0];
+    this.uAsmIn1.value = src.textures[1];
+    this.uLambda.value = p.choppiness;
+    this.uDt.value = dt;
+    this.uFoamRecovery.value = p.foamRecovery;
     q.material = this.assembleMat;
     const next = this.parity ^ 1;
     for (let c = 0; c < this.out.length; c++) {
-      au.uCascade.value = c;
-      au.uPrev.value = this.out[c][this.parity].textures[0];
+      this.uCascade.value = c;
+      this.uPrev.value = this.out[c][this.parity].textures[0];
       q.render(r, this.out[c][next]);
       this.displacement[c] = this.out[c][next].textures[0];
       this.slope[c] = this.out[c][next].textures[1];

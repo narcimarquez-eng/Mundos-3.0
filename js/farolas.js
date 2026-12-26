@@ -4,11 +4,16 @@
 //   prepararFarol(material)       lo llama normalizeAsset (js/asset-registry.js) con cada material: reconoce «…_glass» y «…_bulb»
 //   crearHalos(puntos, diametro)  un resplandor por punto { x, y, z }, todos en una sola orden de dibujo
 //   focoDeFarol(partes)           centro del cristal de un modelo ya partido por extractInstancedParts, o null
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, float, vec3, uniform, attribute, uv, cameraPosition,
+  length, max, min, pow, exp, smoothstep, normalize, Discard, select
+} from 'three/tsl';
+import { crearGeometriaSpritesInstanciados } from './tsl-ayuda.js';
 
 const cristales = new Set(), bombillas = new Set();
 let luz = 0;
-const uLuz = { value: 0 }, uAlto = { value: 600 };
+const uLuz = { value: 0 };
 
 // Encendido (0 apagado, 1 noche) según lo clara que esté la hora (0 noche, 1 día)
 export function encendidoPorDia(dia) {
@@ -51,39 +56,52 @@ export function focoDeFarol(partes) {
   return p.geometry.boundingBox.getCenter(new THREE.Vector3()).applyMatrix4(p.localMatrix);
 }
 
-let matHalo = null, vista = null; // se crean al usarse: las pruebas del núcleo cargan este módulo con un three de mentira
+let matHalo = null; // se crea al usarse: las pruebas del núcleo cargan este módulo con un three de mentira
+let _uLuzHalo = null;
 export function crearHalos(puntos, diametro = 2.2) {
-  vista = vista || new THREE.Vector4();
-  if (!matHalo) matHalo = new THREE.ShaderMaterial({
-    name: 'halo-farol', transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { uLuz, uAlto },
-    vertexShader: `
-      attribute float aTam; uniform float uAlto, uLuz; varying float vF;
-      void main() {
-        vec4 mv = modelViewMatrix * vec4(position, 1.0);
-        float d = -mv.z;
-        mv.xyz *= 1.0 - min(0.35, d * 0.5) / max(d, 0.01); // un poco hacia la cámara: que no lo parta el propio farol
-        gl_Position = projectionMatrix * mv;
-        gl_PointSize = uLuz < 0.01 ? 0.0 : aTam * projectionMatrix[1][1] * uAlto * 0.5 / max(d, 0.5);
-        vF = uLuz * exp(-d * 0.006) * smoothstep(0.4, 2.0, d);
-      }`,
-    fragmentShader: `
-      varying float vF;
-      void main() {
-        float r = length(gl_PointCoord - 0.5) * 2.0;
-        if (r > 1.0) discard;
-        float a = pow(1.0 - r, 2.6) * 0.62 + pow(max(0.0, 1.0 - r * 3.2), 1.6) * 0.5;
-        gl_FragColor = vec4(vec3(1.0, 0.66, 0.30) * a * vF, 1.0);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }`
-  });
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(puntos.flatMap(p => [p.x, p.y, p.z]), 3));
-  g.setAttribute('aTam', new THREE.Float32BufferAttribute(puntos.map(p => diametro * (p.escala || 1)), 1));
-  const o = new THREE.Points(g, matHalo);
+  if (!_uLuzHalo) _uLuzHalo = uniform(uLuz.value).onFrameUpdate(() => uLuz.value);
+  if (!matHalo) {
+    matHalo = new THREE.SpriteNodeMaterial({
+      name: 'halo-farol', transparent: true, depthWrite: false,
+      blending: THREE.AdditiveBlending, sizeAttenuation: true, fog: false
+    });
+    const aPos = attribute('aPos', 'vec3');
+    const aTam = attribute('aTam', 'float');
+    // Un poco hacia la cámara para que no lo parta el propio farol
+    const dirCam = cameraPosition.sub(aPos);
+    const dist = length(dirCam);
+    const empuje = min(float(0.35), dist.mul(0.5)).div(max(dist, 0.01));
+    matHalo.positionNode = aPos.add(normalize(dirCam).mul(empuje));
+    matHalo.scaleNode = select(_uLuzHalo.lessThan(0.01), float(0.0), aTam);
+    const vF = _uLuzHalo.mul(exp(dist.mul(-0.006))).mul(smoothstep(0.4, 2.0, dist));
+    matHalo.colorNode = Fn(() => {
+      const r = length(uv().sub(0.5)).mul(2.0);
+      const a = pow(max(float(0.0), float(1.0).sub(r)), 2.6).mul(0.62)
+        .add(pow(max(float(0.0), float(1.0).sub(r.mul(3.2))), 1.6).mul(0.5));
+      return vec3(1.0, 0.66, 0.30).mul(a).mul(vF);
+    })();
+    matHalo.opacityNode = Fn(() => {
+      const r = length(uv().sub(0.5)).mul(2.0);
+      return select(r.greaterThan(1.0), float(0.0), float(1.0));
+    })();
+    matHalo.userData.tslTipo = 'halo-farol';
+  }
+  const posArr = new Float32Array(puntos.flatMap(p => [p.x, p.y, p.z]));
+  const tamArr = new Float32Array(puntos.map(p => diametro * (p.escala || 1)));
+  const g = crearGeometriaSpritesInstanciados(puntos.length, [
+    ['aPos', posArr, 3],
+    ['aTam', tamArr, 1]
+  ]);
+  const caja = new THREE.Box3();
+  for (const p of puntos) caja.expandByPoint(new THREE.Vector3(p.x, p.y, p.z));
+  g.boundingSphere = new THREE.Sphere();
+  if (puntos.length) {
+    caja.getBoundingSphere(g.boundingSphere);
+    g.boundingSphere.radius += diametro;
+  }
+  const o = new THREE.Sprite(matHalo);
+  o.geometry = g;
+  o.count = puntos.length;
   o.name = 'halos-faroles'; o.renderOrder = 3; o.raycast = () => {};
-  o.onBeforeRender = r => { r.getCurrentViewport(vista); uAlto.value = vista.w; o.material.uniformsNeedUpdate = true; };
-  g.computeBoundingSphere(); g.boundingSphere.radius += diametro;
   return o;
 }

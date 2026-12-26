@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { register } = require('node:module');
 const STUB = 'data:text/javascript,' + encodeURIComponent('export const Cache = { enabled: false }; export class Group {} export class Box3 {} export class Vector3 {} export class GLTFLoader {} export class DRACOLoader {} export const MeshoptDecoder = {}; export function clone() { return null; } export const MathUtils = { clamp: (v, a, b) => Math.max(a, Math.min(b, v)) }; export default {};');
-register('data:text/javascript,' + encodeURIComponent(`export async function resolve(s, c, n) { if (s === 'three' || s.startsWith('three/')) return { url: ${JSON.stringify(STUB)}, shortCircuit: true }; return n(s, c); }`));
+register('data:text/javascript,' + encodeURIComponent(`export async function resolve(s, c, n) { if (s === 'three/webgpu' || s === 'three/tsl') return n(s, c); if (s === 'three' || s.startsWith('three/')) return { url: ${JSON.stringify(STUB)}, shortCircuit: true }; return n(s, c); }`));
 const E = require('../js/escenario-core.js');
 async function nuevaAPI() { const { crearWorldAPI } = await import('../js/world-api.js'), ctx = { E, esc: null }; ctx.abrir = e => { ctx.esc = e; }; return { api: crearWorldAPI(ctx), ctx }; }
 const BASE = { name: 'Fauna', size: 320, res: 129, biome: 'temperate', terrain: { preset: 'plains', seed: 7, zones: [{ mode: 'plateau', pos: { x: 0, z: -110 }, radius: 40, height: 22, talud: 0.5 }] },

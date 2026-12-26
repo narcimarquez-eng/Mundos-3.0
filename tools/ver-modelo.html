@@ -1,11 +1,12 @@
 <!doctype html><html><head><meta charset="utf-8">
-<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}</script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js","three/webgpu":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js","three/tsl":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}</script>
 <style>body{margin:0;background:#9cc}</style></head><body>
 <script type="module">
 // Herramienta de revisión: dibuja un .glb desde cuatro lados (?m=ruta). La usan las pruebas.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-const r = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); r.setSize(1200, 300); document.body.appendChild(r.domElement);
+import { crearRendererWebGPU } from '../js/motor-webgpu.js';
+const r = await crearRendererWebGPU({ antialias: true, preserveDrawingBuffer: true }); r.setSize(1200, 300); document.body.appendChild(r.domElement);
 r.setScissorTest(true);
 const s = new THREE.Scene(); s.background = new THREE.Color('#9cc');
 s.add(new THREE.HemisphereLight('#fff', '#665', 1.4)); const d = new THREE.DirectionalLight('#fff', 2); d.position.set(5, 10, 7); s.add(d);

@@ -1,5 +1,10 @@
 // Fuego, iluminación y volcanismo 3D: antorchas, braseros, hogueras, cristales luminosos y fumarolas de lava
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, float, vec2, vec3, vec4, uniform, uv, positionLocal,
+  abs, max, clamp as clampTSL, mix, smoothstep, pow, sin, cos, length, select
+} from 'three/tsl';
+import { ruido2TSL, fbm2TSL } from '../tsl-ayuda.js';
 import { geoRocaForma, materialRoca } from '../rocas.js';
 import { crearMaterialPolyHaven } from '../fotorrealismo.js';
 import { E, clamp, prepararGeoDetalle, prepararGeoPuerta, _prepararGeoTubo, _crearMaterialMetalForjado, crearRnd, texturaBruma } from './comun.js';
@@ -87,85 +92,57 @@ function crearMaterialLlamaReal(colorHex, fase, tiempoUniform) {
   const cTip = cMid.clone().multiplyScalar(0.55);
   cTip.r = Math.min(1, cTip.r * 1.35);
   const cCore = cMid.clone().lerp(new THREE.Color('#fffbe0'), 0.78);
-  return new THREE.ShaderMaterial({
-    uniforms: {
-      uTiempo: tiempoUniform || { value: 0 },
-      uFase: { value: fase || 0 },
-      uCore: { value: cCore },
-      uMid: { value: cMid },
-      uTip: { value: cTip }
-    },
+  const uTiempoRef = tiempoUniform || { value: 0 };
+  const uTiempo = uTiempoRef.isNode ? uTiempoRef : uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);
+  const uFase = uniform(fase || 0);
+  const uCore = uniform(cCore);
+  const uMid = uniform(cMid);
+  const uTip = uniform(cTip);
+  const mat = new THREE.MeshBasicNodeMaterial({
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
     blending: THREE.AdditiveBlending,
-    vertexShader: `
-      uniform float uTiempo;
-      uniform float uFase;
-      varying vec2 vUv;
-      void main() {
-        vUv = uv;
-        vec3 p = position;
-        float h = uv.y;
-        float t = uTiempo * 7.5 + uFase;
-        // Oscilación orgánica de la lengua de fuego con el aire
-        float swayX = (sin(t + h * 4.8) * 0.10 + sin(t * 1.83 - h * 7.2) * 0.055) * h * h;
-        float swayZ = (cos(t * 1.17 + h * 4.3) * 0.09 + cos(t * 2.11 - h * 6.5) * 0.045) * h * h;
-        p.x += swayX;
-        p.z += swayZ;
-        p.y *= 0.93 + 0.11 * sin(t * 1.45 + uFase * 2.1);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
-      }
-    `,
-    fragmentShader: `
-      uniform float uTiempo;
-      uniform float uFase;
-      uniform vec3 uCore;
-      uniform vec3 uMid;
-      uniform vec3 uTip;
-      varying vec2 vUv;
-
-      float hash21(vec2 p) {
-        p = fract(p * vec2(127.1, 311.7));
-        p += dot(p, p + 34.5);
-        return fract(p.x * p.y);
-      }
-      float vnoise(vec2 p) {
-        vec2 i = floor(p), f = fract(p);
-        vec2 u = f * f * (3.0 - 2.0 * f);
-        return mix(
-          mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
-          mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
-          u.y
-        );
-      }
-
-      void main() {
-        float x = (vUv.x - 0.5) * 2.0; // -1..1
-        float y = vUv.y;               // 0..1
-        float t = uTiempo * 4.2 + uFase;
-
-        float n1 = vnoise(vec2(x * 2.8 + sin(t * 0.7) * 0.3, y * 4.2 - t * 1.9));
-        float n2 = vnoise(vec2(x * 5.6 - t * 0.4, y * 8.4 - t * 3.4));
-        float turb = n1 * 0.65 + n2 * 0.35;
-
-        // Forma esculpida de la llama: base redonda, cuerpo estrechándose y lenguas vivas arriba
-        float ancho = mix(0.86, 0.12, pow(y, 0.85)) + (turb - 0.48) * 0.48 * smoothstep(0.12, 0.95, y);
-        float d = abs(x) / max(0.08, ancho);
-        float baseFade = smoothstep(0.0, 0.14, y);
-        float topFade = 1.0 - smoothstep(0.62, 1.0, y + (0.5 - turb) * 0.28);
-        float mask = smoothstep(1.0, 0.18, d) * baseFade * topFade;
-        if (mask < 0.02) discard;
-
-        // Temperatura del fuego: núcleo blanco-dorado en base/centro -> naranja vivo -> puntas carmesí
-        float calor = smoothstep(0.76, 0.08, y) * smoothstep(0.75, 0.0, d) + turb * 0.18;
-        vec3 col = mix(uTip, uMid, smoothstep(0.12, 0.56, calor));
-        col = mix(col, uCore, smoothstep(0.58, 0.96, calor));
-        float brillo = 1.15 + 0.25 * sin(uTiempo * 13.0 + uFase * 3.0);
-        gl_FragColor = vec4(col * brillo, clamp(mask * 0.96, 0.0, 1.0));
-      }
-    `
+    toneMapped: false,
+    fog: false
   });
+  mat.positionNode = Fn(() => {
+    const vUv = uv();
+    const p = positionLocal.toVar();
+    const h = vUv.y;
+    const h2 = h.mul(h);
+    const t = uTiempo.mul(7.5).add(uFase);
+    const swayX = sin(t.add(h.mul(4.8))).mul(0.10).add(sin(t.mul(1.83).sub(h.mul(7.2))).mul(0.055)).mul(h2);
+    const swayZ = cos(t.mul(1.17).add(h.mul(4.3))).mul(0.09).add(cos(t.mul(2.11).sub(h.mul(6.5))).mul(0.045)).mul(h2);
+    p.x.addAssign(swayX);
+    p.z.addAssign(swayZ);
+    p.y.mulAssign(float(0.93).add(sin(t.mul(1.45).add(uFase.mul(2.1))).mul(0.11)));
+    return p;
+  })();
+  const res = Fn(() => {
+    const vUv = uv();
+    const x = vUv.x.sub(0.5).mul(2.0);
+    const y = vUv.y;
+    const t = uTiempo.mul(4.2).add(uFase);
+    const n1 = ruido2TSL(vec2(x.mul(2.8).add(sin(t.mul(0.7)).mul(0.3)), y.mul(4.2).sub(t.mul(1.9))));
+    const n2 = ruido2TSL(vec2(x.mul(5.6).sub(t.mul(0.4)), y.mul(8.4).sub(t.mul(3.4))));
+    const turb = n1.mul(0.65).add(n2.mul(0.35));
+    const ancho = mix(0.86, 0.12, pow(max(y, 0.0001), 0.85)).add(turb.sub(0.48).mul(0.48).mul(smoothstep(0.12, 0.95, y)));
+    const d = abs(x).div(max(0.08, ancho));
+    const baseFade = smoothstep(0.0, 0.14, y);
+    const topFade = float(1.0).sub(smoothstep(0.62, 1.0, y.add(float(0.5).sub(turb).mul(0.28))));
+    const mask = smoothstep(1.0, 0.18, d).mul(baseFade).mul(topFade);
+    If(mask.lessThan(0.02), () => { Discard(); });
+    const calor = smoothstep(0.76, 0.08, y).mul(smoothstep(0.75, 0.0, d)).add(turb.mul(0.18));
+    const col = mix(uTip, uMid, smoothstep(0.12, 0.56, calor)).mix(uCore, smoothstep(0.58, 0.96, calor));
+    const brillo = float(1.15).add(sin(uTiempo.mul(13.0).add(uFase.mul(3.0))).mul(0.25));
+    return vec4(col.mul(brillo), clampTSL(mask.mul(0.96), 0.0, 1.0));
+  })();
+  mat.colorNode = res.rgb;
+  mat.opacityNode = res.a;
+  mat.uniforms = { uTiempo, uFase, uCore, uMid, uTip };
+  mat.userData.tslTipo = 'llama-real';
+  return mat;
 }
 
 // Construye un conjunto de antorcha o brasero realista (reutilizable dentro de cuevas y como elemento independiente 'antorcha')
@@ -902,89 +879,58 @@ export function crearCristalMagicoReal(el) {
 // 11. VOLCANES, FUMAROLAS Y GRIETAS DE LAVA (Plan 2.2)
 // ============================================================================
 function _crearMaterialMagmaVivo(tiempoUniform, intensidad, modo) {
-  return new THREE.ShaderMaterial({
+  const uTiempoRef = tiempoUniform || { value: 0 };
+  const uTiempo = uTiempoRef.isNode ? uTiempoRef : uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);
+  const uIntensidad = uniform(intensidad);
+  const uModo = uniform(modo);
+  const mat = new THREE.MeshBasicNodeMaterial({
     transparent: true,
     depthWrite: modo === 1,
     side: THREE.DoubleSide,
     polygonOffset: true,
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
-    uniforms: {
-      uTiempo: tiempoUniform || { value: 0 },
-      uIntensidad: { value: intensidad },
-      uModo: { value: modo } // 0: grieta, 1: cráter, 2: fumarola
-    },
-    vertexShader: `
-      varying vec2 vUv;
-      varying vec3 vPosL;
-      void main() {
-        vUv = uv;
-        vPosL = position;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }
-    `,
-    fragmentShader: `
-      uniform float uTiempo;
-      uniform float uIntensidad;
-      uniform float uModo;
-      varying vec2 vUv;
-      varying vec3 vPosL;
-      float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
-      float noise2(vec2 p) {
-        vec2 i = floor(p), f = fract(p);
-        f = f * f * (3.0 - 2.0 * f);
-        return mix(
-          mix(hash2(i), hash2(i + vec2(1.0, 0.0)), f.x),
-          mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), f.x),
-          f.y
-        );
-      }
-      float fbm(vec2 p) {
-        return noise2(p) * 0.55 + noise2(p * 2.13 + 4.2) * 0.30 + noise2(p * 4.41 + 9.7) * 0.15;
-      }
-      void main() {
-        float t = uTiempo;
-        float mascara = 1.0;
-        vec2 p = vUv * vec2(4.0, 4.0);
-        if (uModo < 0.5) {
-          // Grieta lineal con borde irregular roto
-          float c = abs(vUv.x - 0.5) * 2.0;
-          float bR = fbm(vec2(vUv.y * 8.5, 1.3)) * 0.36;
-          float punta = smoothstep(0.0, 0.14, vUv.y) * smoothstep(1.0, 0.86, vUv.y);
-          mascara = smoothstep(1.0, 0.32, c + bR) * punta;
-          p = vec2(vUv.x * 3.5, vUv.y * 10.5 - t * 0.22);
-        } else {
-          // Disco radial (cráter o garganta de fumarola)
-          float r = length((vUv - 0.5) * 2.0);
-          mascara = smoothstep(1.0, 0.62, r);
-          p = (vUv - 0.5) * 6.5 + vec2(sin(t * 0.14), cos(t * 0.11)) * 0.8;
-        }
-        if (mascara < 0.02) discard;
-
-        float n1 = fbm(p + vec2(t * 0.10, -t * 0.16));
-        float n2 = fbm(p * 2.1 - vec2(n1 * 1.4, t * 0.24));
-        float pulso = 0.82 + 0.18 * sin(t * 2.4 + n1 * 6.283);
-        float calor = clamp(smoothstep(0.24, 0.78, n1 * 0.55 + n2 * 0.58) * pulso, 0.0, 1.0);
-
-        // Costra basáltica oscura + grietas incandescentes rojo -> naranja -> amarillo vivo
-        vec3 colCostra = vec3(0.08, 0.04, 0.03);
-        vec3 colRojo = vec3(0.95, 0.18, 0.02);
-        vec3 colNaranja = vec3(1.45, 0.56, 0.06);
-        vec3 colAmarillo = vec3(2.10, 1.42, 0.42);
-        if (uModo > 1.5) {
-          // Garganta de fumarola con tonos azufre/brasa
-          colNaranja = vec3(1.35, 0.82, 0.12);
-          colAmarillo = vec3(1.85, 1.55, 0.45);
-        }
-        vec3 col = mix(colCostra, colRojo, smoothstep(0.15, 0.48, calor));
-        col = mix(col, colNaranja, smoothstep(0.42, 0.74, calor));
-        col = mix(col, colAmarillo, smoothstep(0.70, 0.96, calor));
-        col *= (0.78 + uIntensidad * 0.42);
-
-        gl_FragColor = vec4(col, clamp(mascara * 0.98, 0.0, 1.0));
-      }
-    `
+    toneMapped: false,
+    fog: false
   });
+  const res = Fn(() => {
+    const vUv = uv();
+    const t = uTiempo;
+    const mascara = float(1.0).toVar();
+    const p = vUv.mul(4.0).toVar();
+    If(uModo.lessThan(0.5), () => {
+      const c = abs(vUv.x.sub(0.5)).mul(2.0);
+      const bR = fbm2TSL(vec2(vUv.y.mul(8.5), 1.3)).mul(0.36);
+      const punta = smoothstep(0.0, 0.14, vUv.y).mul(smoothstep(1.0, 0.86, vUv.y));
+      mascara.assign(smoothstep(1.0, 0.32, c.add(bR)).mul(punta));
+      p.assign(vec2(vUv.x.mul(3.5), vUv.y.mul(10.5).sub(t.mul(0.22))));
+    }).Else(() => {
+      const r = length(vUv.sub(0.5).mul(2.0));
+      mascara.assign(smoothstep(1.0, 0.62, r));
+      p.assign(vUv.sub(0.5).mul(6.5).add(vec2(sin(t.mul(0.14)), cos(t.mul(0.11))).mul(0.8)));
+    });
+    If(mascara.lessThan(0.02), () => { Discard(); });
+
+    const n1 = fbm2TSL(p.add(vec2(t.mul(0.10), t.mul(-0.16))));
+    const n2 = fbm2TSL(p.mul(2.1).sub(vec2(n1.mul(1.4), t.mul(0.24))));
+    const pulso = float(0.82).add(sin(t.mul(2.4).add(n1.mul(6.283))).mul(0.18));
+    const calor = clampTSL(smoothstep(0.24, 0.78, n1.mul(0.55).add(n2.mul(0.58))).mul(pulso), 0.0, 1.0);
+
+    const colCostra = vec3(0.08, 0.04, 0.03);
+    const colRojo = vec3(0.95, 0.18, 0.02);
+    const colNaranja = select(uModo.greaterThan(1.5), vec3(1.35, 0.82, 0.12), vec3(1.45, 0.56, 0.06));
+    const colAmarillo = select(uModo.greaterThan(1.5), vec3(1.85, 1.55, 0.45), vec3(2.10, 1.42, 0.42));
+    const col = mix(colCostra, colRojo, smoothstep(0.15, 0.48, calor))
+      .mix(colNaranja, smoothstep(0.42, 0.74, calor))
+      .mix(colAmarillo, smoothstep(0.70, 0.96, calor))
+      .mul(float(0.78).add(uIntensidad.mul(0.42)));
+    return vec4(col, clampTSL(mascara.mul(0.98), 0.0, 1.0));
+  })();
+  mat.colorNode = res.rgb;
+  mat.opacityNode = res.a;
+  mat.uniforms = { uTiempo, uIntensidad, uModo };
+  mat.userData.tslTipo = 'magma-vivo';
+  return mat;
 }
 
 export function crearFumarolaLavaReal(el, ctx) {

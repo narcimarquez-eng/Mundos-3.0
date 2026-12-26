@@ -1,9 +1,15 @@
 // Vegetación de transición global en laderas de pendiente intermedia (~15° a ~32°):
 // añade matorral bajo y parches de roca encastrada para suavizar el paso
 // entre la pradera verde y las paredes rocosas peladas, compatible con cualquier .escenario.json.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, float, vec2, vec3, uniform, texture, varying,
+  attribute, uv, positionLocal, positionGeometry, positionView, viewportCoordinate,
+  dot, sin, cos, fract, clamp, max, smoothstep
+} from 'three/tsl';
+import { origenInstanciaTSL, normalSinGiroTSL } from './tsl-ayuda.js';
 import { materialRoca } from './rocas.js';
-import { textura, GLSL_OPACIDAD } from './arbustos.js';
+import { textura, opacidadFollajeTSL } from './arbustos.js';
 
 const E = window.Escenario;
 
@@ -84,36 +90,38 @@ function geometriaMatorral() {
   return g;
 }
 
-const NORMAL_SIN_GIRO = THREE.ShaderChunk.normal_fragment_begin.replace('gl_FrontFacing ? 1.0 : - 1.0', '1.0');
-
-function crearMaterialMatorral(uTiempo, fade) {
-  const mat = new THREE.MeshStandardMaterial({
-    map: textura(),
+function crearMaterialMatorral(uTiempoRef, fadeRef) {
+  const tMap = texture(textura());
+  const uTiempo = uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);
+  const uFade = uniform(fadeRef.value.clone()).onFrameUpdate(() => fadeRef.value);
+  const mat = new THREE.MeshStandardNodeMaterial({
     alphaTest: 0.42,
     side: THREE.DoubleSide,
     roughness: 0.90,
     metalness: 0,
     envMapIntensity: 1.0
   });
-  mat.onBeforeCompile = sh => {
-    sh.uniforms.uTiempo = uTiempo;
-    sh.uniforms.uFade = fade;
-    sh.vertexShader = 'attribute vec4 aRect;\nuniform float uTiempo;\nvarying float vDistCam;\n' + sh.vertexShader
-      .replace('#include <uv_vertex>', '#include <uv_vertex>\n  vMapUv = aRect.xy + uv * aRect.zw;')
-      .replace('#include <begin_vertex>', `#include <begin_vertex>
-        vec3 oM = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
-        float fM = oM.x * 0.29 + oM.z * 0.21;
-        transformed.x += sin(uTiempo * 1.9 + fM) * 0.055 * transformed.y * transformed.y;
-        transformed.z += cos(uTiempo * 1.5 + fM * 1.2) * 0.045 * transformed.y * transformed.y;`)
-      .replace('#include <project_vertex>', '#include <project_vertex>\n  vDistCam = -mvPosition.z;');
-    sh.fragmentShader = 'uniform vec2 uFade;\nvarying float vDistCam;\n' + sh.fragmentShader
-      .replace('#include <normal_fragment_begin>', NORMAL_SIN_GIRO)
-      .replace('#include <map_fragment>', GLSL_OPACIDAD)
-      .replace('#include <alphatest_fragment>', `#include <alphatest_fragment>
-        float fD = clamp((vDistCam - uFade.x) / max(1.0, uFade.y - uFade.x), 0.0, 1.0);
-        if (fD > 0.001 && fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) < fD) discard;`);
-  };
-  mat.customProgramCacheKey = () => 'matorralLadera-v2';
+  const aRect = attribute('aRect', 'vec4');
+  const vUvAtlas = varying(aRect.xy.add(uv().mul(aRect.zw)), 'vMatLadUv');
+  const vDistCam = varying(positionView.z.negate(), 'vMatLadDist');
+  mat.positionNode = Fn(() => {
+    const oM = origenInstanciaTSL();
+    const fM = oM.x.mul(0.29).add(oM.z.mul(0.21));
+    const y2 = positionGeometry.y.mul(positionGeometry.y);
+    const dx = sin(uTiempo.mul(1.9).add(fM)).mul(0.055).mul(y2);
+    const dz = cos(uTiempo.mul(1.5).add(fM.mul(1.2))).mul(0.045).mul(y2);
+    return positionLocal.add(vec3(dx, 0.0, dz));
+  })();
+  const op = opacidadFollajeTSL(tMap, vUvAtlas);
+  mat.colorNode = op.color;
+  mat.opacityNode = Fn(() => {
+    const fD = clamp(vDistCam.sub(uFade.x).div(max(1.0, uFade.y.sub(uFade.x))), 0.0, 1.0);
+    const h = fract(sin(dot(viewportCoordinate.xy, vec2(12.9898, 78.233))).mul(43758.5453));
+    If(fD.greaterThan(0.001).and(h.lessThan(fD)), () => { Discard(); });
+    return op.alpha;
+  })();
+  mat.normalNode = normalSinGiroTSL();
+  mat.userData.tslTipo = 'matorral-ladera';
   return mat;
 }
 

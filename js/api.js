@@ -5,7 +5,7 @@ import { PRESETS_PROC_TREE, crearArbolProcGroup, listarCatalogoProcThreeTree } f
 import { materialXZ } from './world-medicion.js';
 import { crearWorldAPI } from './world-api.js';
 
-export const API_VERSION = '2.0.0';
+export const API_VERSION = '3.0.0';
 
 /**
  * Construye el catálogo completo de capacidades del motor a partir de window.Escenario.

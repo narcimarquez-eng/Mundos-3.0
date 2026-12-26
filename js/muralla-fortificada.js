@@ -124,76 +124,48 @@ export function crearFabricaMaterialesMuralla(THREE) {
   }
 
   function aplicarWeatheringShader(mat, opts) {
+    const TSL = THREE.TSL;
+    if (!TSL || !mat.isNodeMaterial) return;
     const snowMix = opts.snowMix || 0;
     const rainStrength = opts.rainStrength != null ? opts.rainStrength : 0.22;
     const macroStrength = opts.macroStrength != null ? opts.macroStrength : 0.16;
-    const key = 'fort-wall-w2' + (snowMix > 0.01 ? '-nieve' : ''); // las cantidades van en un uniform: un solo programa
-    mat.customProgramCacheKey = () => key;
-    mat.onBeforeCompile = (shader) => {
-      shader.uniforms.uDesgaste = { value: new THREE.Vector3(macroStrength, rainStrength, snowMix) };
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          '#include <common>\nvarying vec3 vFortWorldPos;\nvarying vec3 vFortWorldNrm;'
-        )
-        .replace(
-          '#include <worldpos_vertex>',
-          `#include <worldpos_vertex>
-          vec4 fortWp = modelMatrix * vec4(transformed, 1.0);
-          vFortWorldPos = fortWp.xyz;
-          vFortWorldNrm = normalize(mat3(modelMatrix) * objectNormal);`
-        );
+    const fortHash = (p) => TSL.fract(TSL.sin(TSL.dot(p, TSL.vec2(127.1, 311.7))).mul(43758.5453));
+    const fortNoise = TSL.Fn(([p]) => {
+      const i = TSL.floor(p);
+      const f = TSL.fract(p);
+      const u = f.mul(f).mul(TSL.float(3.0).sub(f.mul(2.0)));
+      return TSL.mix(
+        TSL.mix(fortHash(i), fortHash(i.add(TSL.vec2(1.0, 0.0))), u.x),
+        TSL.mix(fortHash(i.add(TSL.vec2(0.0, 1.0))), fortHash(i.add(TSL.vec2(1.0, 1.0))), u.x),
+        u.y
+      );
+    });
+    const uDesgaste = TSL.uniform(new THREE.Vector3(macroStrength, rainStrength, snowMix));
+    const vPos = TSL.positionWorld;
+    const vNrm = TSL.normalize(TSL.normalWorldGeometry);
+    mat.colorNode = TSL.Fn(() => {
+      const col = TSL.materialColor.rgb.toVar();
+      const fMacro = fortNoise(vPos.xz.mul(0.14).add(TSL.vec2(vPos.y.mul(0.11), 2.7))).mul(0.65)
+        .add(fortNoise(vPos.xz.mul(0.42).sub(TSL.vec2(1.3, vPos.y.mul(0.35)))).mul(0.35));
+      col.mulAssign(TSL.float(1.0).sub(uDesgaste.x.mul(0.5)).add(fMacro.mul(uDesgaste.x)));
 
-      shader.fragmentShader = shader.fragmentShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-          varying vec3 vFortWorldPos;
-          varying vec3 vFortWorldNrm;
-          uniform vec3 uDesgaste;
-          float fortHash(vec2 p) {
-            p = fract(p * vec2(127.1, 311.7));
-            p += dot(p, p + 43.21);
-            return fract(p.x * p.y);
-          }
-          float fortNoise(vec2 p) {
-            vec2 i = floor(p), f = fract(p);
-            vec2 u = f * f * (3.0 - 2.0 * f);
-            return mix(
-              mix(fortHash(i), fortHash(i + vec2(1.0, 0.0)), u.x),
-              mix(fortHash(i + vec2(0.0, 1.0)), fortHash(i + vec2(1.0, 1.0)), u.x),
-              u.y
-            );
-          }`
-        )
-        .replace(
-          '#include <color_fragment>',
-          `#include <color_fragment>
-          // Variación macro en espacio mundo para eliminar cualquier repetición de sillería
-          float fMacro = fortNoise(vFortWorldPos.xz * 0.14 + vec2(vFortWorldPos.y * 0.11, 2.7)) * 0.65
-                       + fortNoise(vFortWorldPos.xz * 0.42 - vec2(1.3, vFortWorldPos.y * 0.35)) * 0.35;
-          diffuseColor.rgb *= (1.0 - uDesgaste.x * 0.5) + fMacro * uDesgaste.x;
+      const wallVert = TSL.float(1.0).sub(TSL.abs(vNrm.y));
+      const wallTan = TSL.normalize(TSL.vec2(vNrm.z.negate(), vNrm.x).add(TSL.vec2(1e-4, 0.0)));
+      const streakCoord = TSL.dot(vPos.xz, wallTan).mul(1.35);
+      const streak = fortNoise(TSL.vec2(streakCoord, vPos.y.mul(0.14)))
+        .mul(fortNoise(TSL.vec2(streakCoord.mul(2.7), vPos.y.mul(0.38))));
+      const rainDark = TSL.smoothstep(0.42, 0.85, streak).mul(wallVert).mul(uDesgaste.y);
+      col.mulAssign(TSL.float(1.0).sub(rainDark));
 
-          // Sutiles escorrentías verticales de lluvia en paredes verticales (proyectadas sobre la tangente del lienzo)
-          float wallVert = 1.0 - abs(vFortWorldNrm.y);
-          vec2 wallTan = normalize(vec2(-vFortWorldNrm.z, vFortWorldNrm.x) + vec2(1e-4, 0.0));
-          float streakCoord = dot(vFortWorldPos.xz, wallTan) * 1.35;
-          float streak = fortNoise(vec2(streakCoord, vFortWorldPos.y * 0.14)) * fortNoise(vec2(streakCoord * 2.7, vFortWorldPos.y * 0.38));
-          float rainDark = smoothstep(0.42, 0.85, streak) * wallVert * uDesgaste.y;
-          diffuseColor.rgb *= (1.0 - rainDark);
-
-          // Acumulación de nieve en remates superiores para bioma nevado
-          ${snowMix > 0.01 ? `
-          float snowMask = smoothstep(0.58, 0.86, vFortWorldNrm.y + (fMacro - 0.5) * 0.16) * uDesgaste.z;
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.86, 0.90, 0.94), snowMask);
-          ` : ''}`
-        )
-        .replace(
-          '#include <roughnessmap_fragment>',
-          `#include <roughnessmap_fragment>
-          roughnessFactor = clamp(roughnessFactor, 0.82, 0.96);`
-        );
-    };
+      if (snowMix > 0.01) {
+        const snowMask = TSL.smoothstep(0.58, 0.86, vNrm.y.add(fMacro.sub(0.5).mul(0.16))).mul(uDesgaste.z);
+        col.assign(TSL.mix(col, TSL.vec3(0.86, 0.90, 0.94), snowMask));
+      }
+      return col;
+    })();
+    mat.roughnessNode = TSL.clamp(TSL.materialRoughness, 0.82, 0.96);
+    mat.userData = mat.userData || {};
+    mat.userData.tslTipo = 'fort-wall-w2';
   }
 
   function obtenerMateriales(biomeRaw) {
@@ -207,7 +179,8 @@ export function crearFabricaMaterialesMuralla(THREE) {
     const oakPbr = cargarSetPbr('weathered_brown_planks');
     const ironPbr = cargarSetPbr('metal_plate');
 
-    const matStoneWall = new THREE.MeshStandardMaterial({
+    const MatStd = THREE.MeshStandardNodeMaterial || THREE.MeshStandardMaterial;
+    const matStoneWall = new MatStd({
       color: prof.wallTint,
       map: wallPbr.map,
       normalMap: wallPbr.normalMap,
@@ -219,7 +192,7 @@ export function crearFabricaMaterialesMuralla(THREE) {
     });
     aplicarWeatheringShader(matStoneWall, { snowMix: prof.snowMix, rainStrength: 0.24, macroStrength: 0.18 });
 
-    const matStoneTrim = new THREE.MeshStandardMaterial({
+    const matStoneTrim = new MatStd({
       color: prof.trimTint,
       map: trimPbr.map,
       normalMap: trimPbr.normalMap,
@@ -231,7 +204,7 @@ export function crearFabricaMaterialesMuralla(THREE) {
     });
     aplicarWeatheringShader(matStoneTrim, { snowMix: Math.min(0.92, prof.snowMix * 1.08), rainStrength: 0.18, macroStrength: 0.14 });
 
-    const matSlateRoof = new THREE.MeshStandardMaterial({
+    const matSlateRoof = new MatStd({
       color: prof.roofTint,
       map: roofPbr.map,
       normalMap: roofPbr.normalMap,

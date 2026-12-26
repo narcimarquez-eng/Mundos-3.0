@@ -4,7 +4,19 @@
 //   medio  → la versión simplificada (nodos «tronco_medio» y «copa_medio», ver tools/preparar-arboles.mjs)
 //   lejos  → un impostor: una tarjeta que mira a la cámara con la foto del árbol hecha desde 8 ángulos
 // Cada 0,1 s se reparte cada árbol en su nivel y se descartan los que quedan fuera de la vista.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, float, vec2, vec3, vec4, uniform, texture, varying,
+  attribute, referenceAttribute, uv, materialColor, output,
+  positionLocal, positionGeometry, cameraPosition, cameraViewMatrix, cameraProjectionMatrix,
+  modelWorldMatrix,
+  dFdx, dFdy, abs, dot, normalize, length, floor, mod, atan, sqrt, log2,
+  max, min, clamp, mix, smoothstep
+} from 'three/tsl';
+import {
+  convertirANodeMaterial, copiarNodosTSL, vientoFollajeTSL,
+  normalSinGiroTSL, desatFrioTSL
+} from './tsl-ayuda.js';
 import { generarEspecieEzTreeAsync } from './arboles-ez.js';
 import { generarEspecieProcTreeAsync } from './arboles-procthree.js';
 const rutaMundos = r => (typeof r === 'string' && r && !/^([a-z][a-z0-9+.-]*:|\/)/i.test(r) ? (globalThis.MUNDOS_BASE || '') : '') + r; // MUNDOS_BASE: carpeta de esta copia (p. ej. 'vendor/mundos/')
@@ -77,172 +89,53 @@ function normalesDeCopa(geos, mezcla, soloNormales = false) {
     g.userData.sombreadoCopa3D = true;
   }
 }
-const NORMAL_SIN_GIRO = THREE.ShaderChunk.normal_fragment_begin.replace('gl_FrontFacing ? 1.0 : - 1.0', '1.0');
-// Wrap lighting / half-lambert suave + translucidez a contraluz en tarjetas de follaje para evitar parches quemados y sombras duras
-const LUZ_FISICA_FOLLAJE = THREE.ShaderChunk.lights_physical_pars_fragment
-  .replace(
-    'float dotNL = saturate( dot( geometryNormal, directLight.direction ) );\n\tvec3 irradiance = dotNL * directLight.color;',
-    `float rawNL = dot( geometryNormal, directLight.direction );
-\tfloat dotNL = saturate( rawNL );
-\tfloat wrapNL = clamp( ( rawNL + 0.55 ) / 1.55, 0.0, 1.0 );
-\tfloat softDiffuseNL = pow( wrapNL, 1.12 ) * 0.78;
-\tfloat viewBack = pow( saturate( dot( geometryViewDir, -directLight.direction ) ), 2.6 );
-\tfloat backWrap = saturate( -rawNL * 0.65 + 0.35 );
-\tvec3 sssTint = vec3( 1.04, 1.01, 0.90 ) * ( ( 0.10 + 0.24 * viewBack ) * backWrap );
-\tvec3 irradiance = dotNL * directLight.color;
-\tvec3 foliageDiffuseIrradiance = ( vec3( softDiffuseNL ) + sssTint ) * directLight.color;`
-  )
-  .replace(
-    'reflectedLight.directSpecular += irradiance * specularBRDF * material.multiScatteringCompensation;',
-    'reflectedLight.directSpecular += irradiance * specularBRDF * material.multiScatteringCompensation * 0.42;'
-  )
-  .replace(
-    'reflectedLight.directDiffuse += irradiance * diffuseBRDF * ( 1.0 - F );',
-    'reflectedLight.directDiffuse += foliageDiffuseIrradiance * diffuseBRDF * ( 1.0 - F );'
-  );
-
-// Dentro de una copa, buena parte de la luz del cielo llega rebotada en otras hojas: verdosa, no azul. Sin esto, las
-// copas de hoja gris (pinsapo) salen azules de cerca y verdes en la foto de lejos. uCopa.y = cuánto se corrige
-const LUZ_CIELO_COPA = `#include <lights_fragment_maps>
-  #if defined( RE_IndirectDiffuse )
-    vec3 luzCielo = irradiance;
-    #if defined( USE_ENVMAP ) && defined( STANDARD )
-      luzCielo = iblIrradiance;
-    #endif
-    luzCielo = mix(luzCielo, dot(luzCielo, vec3(0.2126, 0.7152, 0.0722)) * vec3(0.93, 1.03, 0.88), uCopa.y);
-    #if defined( USE_ENVMAP ) && defined( STANDARD )
-      iblIrradiance = luzCielo;
-    #else
-      irradiance = luzCielo;
-    #endif
-  #endif
-  #if defined( USE_ENVMAP ) && defined( RE_IndirectSpecular )
-    radiance *= 0.35; // brillo del cielo: casi todo lo tapan las ramas de al lado
-  #endif`;
-// Al alejarse, los mipmaps promedian la opacidad y las ramitas finas dejan de pasar el corte: el árbol se quedaba calvo.
-// Se sube la opacidad con el nivel de mipmap. uCopa.x = cuánto por nivel
-const OPACIDAD_COPA = `
-  #ifdef USE_MAP
-    vec2 texel = vMapUv * vec2(textureSize(map, 0));
-    vec2 tdx = dFdx(texel), tdy = dFdy(texel);
-    diffuseColor.a *= 1.0 + uCopa.x * max(0.0, 0.5 * log2(max(dot(tdx, tdx), dot(tdy, tdy))));
-  #endif
-  #include <alphatest_fragment>`;
 export const COPA = { value: new THREE.Vector2(0.3, 0.7) };
-
-// Balanceo con el viento: tronco flexible + movimiento suave de viento por racimo de hojas en vertex shader
-// En hojas, desatura sutilmente cerezos rosados y copas amarillentas cuando el cielo/skybox es frío o brumoso
-export function conViento(mat, viento, hojas, desatFrio) {
-  mat.onBeforeCompile = sh => {
-    if (hojas) {
-      sh.uniforms.uDesatFrio = desatFrio || { value: 0 };
-      sh.uniforms.uCopa = COPA;
-      sh.fragmentShader = 'uniform float uDesatFrio;\nuniform vec2 uCopa;\n' + sh.fragmentShader
-        .replace('#include <alphatest_fragment>', OPACIDAD_COPA)
-        .replace('#include <lights_fragment_maps>', LUZ_CIELO_COPA)
-        .replace('#include <normal_fragment_begin>', NORMAL_SIN_GIRO)
-        .replace('#include <lights_physical_pars_fragment>', LUZ_FISICA_FOLLAJE)
-        .replace('#include <color_fragment>', `#include <color_fragment>
-          if (uDesatFrio > 0.001) {
-            vec3 fc = diffuseColor.rgb;
-            float fLum = dot(fc, vec3(0.299, 0.587, 0.114));
-            float esRosa = smoothstep(0.05, 0.24, fc.r - fc.g) * smoothstep(-0.04, 0.14, fc.b - fc.g * 0.72);
-            float esAmarillo = smoothstep(0.06, 0.24, min(fc.r, fc.g) - fc.b) * smoothstep(-0.08, 0.14, fc.r - fc.g * 0.80);
-            float desat = clamp(uDesatFrio * (0.09 + 0.36 * esRosa + 0.34 * esAmarillo), 0.0, 0.52);
-            vec3 tonoFrio = vec3(fLum) * vec3(0.96, 0.99, 1.03);
-            diffuseColor.rgb = mix(fc, tonoFrio, desat);
-          }`);
-    }
-    sh.uniforms.uViento = viento;
-    sh.vertexShader = 'uniform float uViento;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
-      #ifdef USE_INSTANCING
-        vec3 vO = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
-      #else
-        vec3 vO = vec3(0.0);
-      #endif
-      float vH = max(0.0, transformed.y);
-      float vF = vH * vH;
-      float vFase = vO.x * 0.071 + vO.z * 0.053;
-      float vRafaga = sin(uViento * 1.15 + vFase) * 0.72 + sin(uViento * 2.05 + vFase * 1.7) * 0.28;
-      transformed.x += vRafaga * 0.015 * vF;
-      transformed.z += cos(uViento * 0.98 + vFase * 1.3) * 0.011 * vF;
-      ${hojas ? `
-      float vHojaMask = smoothstep(0.14, 0.85, vH);
-      float vLocal = position.x * 11.5 + position.y * 7.2 + position.z * 9.8 + vFase * 2.1;
-      transformed.x += sin(uViento * 2.85 + vLocal) * 0.011 * vHojaMask;
-      transformed.y += sin(uViento * 3.65 + vLocal * 1.35) * 0.0065 * vHojaMask;
-      transformed.z += cos(uViento * 2.45 + vLocal * 0.92) * 0.010 * vHojaMask;` : ''}`);
-  };
-  mat.customProgramCacheKey = () => 'viento5' + (hojas ? 'H' : 'T');
+let _uCopa = null;
+function nodoCopa() {
+  if (!_uCopa) _uCopa = uniform(COPA.value.clone()).onFrameUpdate(() => COPA.value);
+  return _uCopa;
 }
 
-const VERT_IMPOSTOR = /* glsl */`
-  uniform float uF, uW, uH;
-  varying vec2 vUv;
-  varying vec3 vTinte;
-  varying float vBrumaBorde;
-  uniform vec2 uBorde;
-  uniform vec3 uSol;
-  varying vec3 vSol;
-  varying vec2 vLado;
-  #include <common>
-  #include <fog_pars_vertex>
-  void main() {
-    vec3 o = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-    float esc = length(instanceMatrix[1].xyz);
-    float giro = atan(-instanceMatrix[0].z, instanceMatrix[0].x);
-    vec3 a = cameraPosition - o;
-    float ang = atan(a.x, a.z) - giro;
-    float fr = mod(floor(ang / 6.28318530718 * uF + 0.5), uF);
-    vec3 der = normalize(vec3(a.z, 0.0, -a.x) + vec3(1e-5, 0.0, 0.0));
-    vec3 w = o + der * position.x * uW * esc + vec3(0.0, (position.y * uH - 0.01) * esc, 0.0);
-    vSol = vec3(dot(der, uSol), uSol.y, dot(normalize(vec3(a.x, 0.0, a.z) + vec3(0.0, 0.0, 1e-5)), uSol));
-    vLado = vec2(position.x * 2.0, position.y * 2.2 - 1.2);
-    vUv = vec2((fr + position.x + 0.5) / uF, position.y);
-    #ifdef USE_INSTANCING_COLOR
-      vTinte = instanceColor;
-    #else
-      vTinte = vec3(1.0);
-    #endif
-    // Árboles de la sierra del borde: la misma bruma que su suelo (BORDE_MONTES en js/suelos.js)
-    vBrumaBorde = uBorde.y > 0.0 && max(abs(o.x), abs(o.z)) > uBorde.x ? 0.62 * smoothstep(0.12, 0.95, length(a) / uBorde.y) : 0.0;
-    vec4 mvPosition = viewMatrix * vec4(w, 1.0);
-    gl_Position = projectionMatrix * mvPosition;
-    #include <fog_vertex>
-  }`;
-const FRAG_IMPOSTOR = /* glsl */`
-  uniform sampler2D uMapa;
-  uniform float uLuz;
-  uniform float uDesatFrio;
-  varying vec2 vUv;
-  varying vec3 vTinte;
-  varying float vBrumaBorde;
-  varying vec3 vSol;
-  varying vec2 vLado;
-  #include <common>
-  #include <fog_pars_fragment>
-  void main() {
-    vec4 c = texture2D(uMapa, vUv);
-    if (c.a < 0.5) discard;
-    vec3 col = c.rgb / max(c.a, 0.001) * vTinte;
-    // La foto lleva una luz fija: aquí se aclara el lado del sol y se oscurece el contrario, como si la copa fuera una bola
-    vec3 nCopa = normalize(vec3(vLado, sqrt(max(0.05, 1.0 - dot(vLado, vLado)))));
-    col *= 0.82 + 0.36 * smoothstep(-0.7, 0.9, dot(nCopa, vSol));
-    if (uDesatFrio > 0.001) {
-      float fLum = dot(col, vec3(0.299, 0.587, 0.114));
-      float esRosa = smoothstep(0.05, 0.24, col.r - col.g) * smoothstep(-0.04, 0.14, col.b - col.g * 0.72);
-      float esAmarillo = smoothstep(0.06, 0.24, min(col.r, col.g) - col.b) * smoothstep(-0.08, 0.14, col.r - col.g * 0.80);
-      float desat = clamp(uDesatFrio * (0.09 + 0.36 * esRosa + 0.34 * esAmarillo), 0.0, 0.52);
-      col = mix(col, vec3(fLum) * vec3(0.96, 0.99, 1.03), desat);
+// Balanceo con el viento en TSL: tronco flexible + movimiento suave de viento por racimo de hojas.
+// Devuelve un NodeMaterial (si recibe uno clásico, lo convierte preservando propiedades y userData).
+export function conViento(matIn, vientoRef, hojas, desatFrioRef) {
+  const mat = convertirANodeMaterial(matIn, THREE.MeshStandardNodeMaterial);
+  const uViento = (vientoRef && vientoRef.isNode)
+    ? vientoRef
+    : uniform((vientoRef && vientoRef.value) || 0).onFrameUpdate(() => (vientoRef && vientoRef.value) || 0);
+  mat.positionNode = vientoFollajeTSL({ uViento, hojas: !!hojas });
+  if (hojas) {
+    const uDesatFrio = (desatFrioRef && desatFrioRef.isNode)
+      ? desatFrioRef
+      : uniform((desatFrioRef && desatFrioRef.value) || 0).onFrameUpdate(() => (desatFrioRef && desatFrioRef.value) || 0);
+    const uCopa = nodoCopa();
+    const texImg = mat.map && mat.map.image;
+    const tw = (texImg && texImg.width) || 512;
+    const th = (texImg && texImg.height) || 512;
+    const tMap = mat.map ? texture(mat.map) : null;
+    mat.colorNode = Fn(() => {
+      const base = materialColor.rgb.toVar();
+      If(uDesatFrio.greaterThan(0.001), () => {
+        base.assign(desatFrioTSL(base, uDesatFrio));
+      });
+      return base;
+    })();
+    if (tMap) {
+      mat.opacityNode = Fn(() => {
+        const texel = uv().mul(vec2(tw, th));
+        const tdx = dFdx(texel);
+        const tdy = dFdy(texel);
+        const boost = float(1.0).add(uCopa.x.mul(max(0.0, log2(max(dot(tdx, tdx), dot(tdy, tdy))).mul(0.5))));
+        return tMap.sample(uv()).a.mul(boost);
+      })();
     }
-    gl_FragColor = vec4(col * uLuz * mix(0.8, 1.0, smoothstep(0.55, 0.95, uLuz)), 1.0); // borde suavizado: se recupera el color
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
-    #include <fog_fragment>
-    #ifdef USE_FOG
-      gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, vBrumaBorde);
-    #endif
-  }`;
+    mat.normalNode = normalSinGiroTSL();
+    mat.userData.tslTipo = 'arbol-copa';
+  } else {
+    mat.userData.tslTipo = 'arbol-tronco';
+  }
+  return mat;
+}
 
 // Huella de las copas vistas desde arriba, para la sombra de los árboles que ya no dan sombra de verdad (los lejanos y,
 // en calidad baja, todos). arboles: [x, z, radio, …]; escribe en `datos` (n × n, 0–255) el cuadrado de -lado a lado metros
@@ -350,8 +243,9 @@ export class Vegetacion {
       matCopa.alphaToCoverage = true;
       // Emisivo muy contenido: el wrap lighting y la translucidez direccional ya iluminan suavemente las hojas sin quemarlas
       matCopa.emissiveMap = matCopa.map; matCopa.emissive = new THREE.Color(1, 1, 1); matCopa.emissiveIntensity = (def.ezTree || def.procTree ? 0.058 : 0.052) * this.luz.value;
+      matCopa = conViento(matCopa, this.viento, true, this.ambienteFrio);
+      matTronco = conViento(matTronco, this.viento, false);
       this.materialesCopa = (this.materialesCopa || []).concat(matCopa);
-      conViento(matTronco, this.viento, false); conViento(matCopa, this.viento, true, this.ambienteFrio);
       const esp = {
         id, alto: def.alto || altoDesdeGen || alto, ancho,
         cerca: [[geos.tronco, matTronco], [geos.copa, matCopa]],
@@ -372,14 +266,25 @@ export class Vegetacion {
     const r = this.o.renderer;
     const W = esp.ancho * 1.04, H = 1.02;
     const fh = this.d.frame, fw = Math.max(32, Math.round(fh * W / H));
-    const rt = new THREE.WebGLRenderTarget(fw * FRAMES, fh, { type: THREE.HalfFloatType, samples: 4, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
+    const rt = new THREE.RenderTarget(fw * FRAMES, fh, { type: THREE.HalfFloatType, samples: 0, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
     const escena = new THREE.Scene();
-    // materiales opacos para la foto (con alphaToCoverage la transparencia de las hojas acabaría en la textura)
-    for (const [g, m] of esp.cerca) { const mf = m.clone(); mf.alphaToCoverage = false; mf.onBeforeCompile = m.onBeforeCompile; mf.customProgramCacheKey = () => m.customProgramCacheKey() + 'foto'; escena.add(new THREE.Mesh(g, mf)); }
+    for (const [g, m] of esp.cerca) {
+      const mf = m.clone();
+      mf.alphaToCoverage = false;
+      copiarNodosTSL(mf, m);
+      escena.add(new THREE.Mesh(g, mf));
+    }
     escena.add(new THREE.AmbientLight('#d6e0ff', FOTO.ambiente));
     const sol = new THREE.DirectionalLight('#fff4e0', FOTO.sol); escena.add(sol, sol.target);
     const cam = new THREE.OrthographicCamera(-W / 2, W / 2, H - 0.01, -0.01, 0.01, 20);
-    const antes = { rt: r.getRenderTarget(), color: r.getClearColor(new THREE.Color()), alfa: r.getClearAlpha(), auto: r.autoClear, sombras: r.shadowMap.enabled, desat: this.ambienteFrio.value };
+    const antes = {
+      rt: r.getRenderTarget(),
+      color: r.getClearColor ? r.getClearColor(new THREE.Color()) : new THREE.Color(0),
+      alfa: r.getClearAlpha ? r.getClearAlpha() : 1,
+      auto: r.autoClear,
+      sombras: r.shadowMap.enabled,
+      desat: this.ambienteFrio.value
+    };
     this.ambienteFrio.value = 0;
     r.shadowMap.enabled = false;
     r.setRenderTarget(rt); r.setClearColor(0x000000, 0); r.clear();
@@ -387,7 +292,6 @@ export class Vegetacion {
     for (let k = 0; k < FRAMES; k++) {
       const a = k / FRAMES * Math.PI * 2;
       cam.position.set(Math.sin(a) * 5, 0, Math.cos(a) * 5); cam.lookAt(0, 0, 0);
-      // la luz viene de arriba y un poco de lado respecto a la cámara, igual en todas las fotos
       sol.position.set(Math.sin(a + 0.6) * 3, 4, Math.cos(a + 0.6) * 3);
       rt.viewport.set(k * fw, 0, fw, fh); rt.scissor.set(k * fw, 0, fw, fh); rt.scissorTest = true;
       r.setRenderTarget(rt);
@@ -396,14 +300,89 @@ export class Vegetacion {
     rt.scissorTest = false;
     this.ambienteFrio.value = antes.desat;
     r.setRenderTarget(antes.rt); r.setClearColor(antes.color, antes.alfa); r.autoClear = antes.auto; r.shadowMap.enabled = antes.sombras;
-    const mat = new THREE.ShaderMaterial({
-      uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uMapa: { value: null }, uF: { value: FRAMES }, uW: { value: W }, uH: { value: H }, uBorde: { value: null }, uSol: { value: null } }]),
-      vertexShader: VERT_IMPOSTOR, fragmentShader: FRAG_IMPOSTOR, fog: true
+
+    const uMapa = texture(rt.texture);
+    const uF = uniform(FRAMES);
+    const uW = uniform(W);
+    const uH = uniform(H);
+    const uLuz = uniform(this.luz.value).onFrameUpdate(() => this.luz.value);
+    const uBorde = uniform(this.borde.value.clone()).onFrameUpdate(() => this.borde.value);
+    const uSol = uniform(this.sol.value.clone()).onFrameUpdate(() => this.sol.value);
+    const uDesatFrio = uniform(this.ambienteFrio.value).onFrameUpdate(() => this.ambienteFrio.value);
+    const uFogColor = uniform(new THREE.Color('#bcd3e6'));
+    const uFogOn = uniform(0);
+    const uFogNear = uniform(0);
+    const uFogFar = uniform(1);
+    const uFogDensity = uniform(0);
+    uFogOn.onRenderUpdate(({ scene }) => {
+      const f = scene && scene.fog;
+      if (!f) return 0;
+      uFogColor.value.copy(f.color);
+      if (f.isFogExp2) { uFogDensity.value = f.density; return 2; }
+      uFogNear.value = f.near; uFogFar.value = f.far; return 1;
     });
-    mat.uniforms.uMapa.value = rt.texture;
-    mat.uniforms.uLuz = this.luz; mat.uniforms.uBorde = this.borde; mat.uniforms.uSol = this.sol;
-    mat.uniforms.uDesatFrio = this.ambienteFrio;
+
+    const mat = new THREE.MeshBasicNodeMaterial({ fog: false, toneMapped: true });
     mat.userData.sinSSAO = true;
+    mat.userData.tslTipo = 'arbol-impostor';
+    mat.uniforms = { uMapa, uF, uW, uH, uLuz, uBorde, uSol, uDesatFrio };
+
+    const mInst = Fn((_, builder) => (
+      (builder.object && builder.object.isInstancedMesh && builder.object.instanceMatrix)
+        ? modelWorldMatrix.mul(referenceAttribute('instanceMatrix', 'mat4'))
+        : modelWorldMatrix
+    ))();
+    const oInst = mInst.element(3).xyz;
+    const escInst = length(mInst.element(1).xyz);
+    const giroInst = atan(mInst.element(0).z.negate(), mInst.element(0).x);
+    const aInst = cameraPosition.sub(oInst);
+    const angInst = atan(aInst.x, aInst.z).sub(giroInst);
+    const frInst = mod(floor(angInst.div(6.28318530718).mul(uF).add(0.5)), uF);
+    const derInst = normalize(vec3(aInst.z.add(1e-5), 0.0, aInst.x.negate()));
+    const wInst = oInst.add(derInst.mul(positionGeometry.x.mul(uW).mul(escInst)))
+      .add(vec3(0.0, positionGeometry.y.mul(uH).sub(0.01).mul(escInst), 0.0));
+    const hDirInst = normalize(vec3(aInst.x, 0.0, aInst.z.add(1e-5)));
+    const vSolImp = varying(vec3(dot(derInst, uSol), uSol.y, dot(hDirInst, uSol)), 'vImpSol');
+    const vLadoImp = varying(vec2(positionGeometry.x.mul(2.0), positionGeometry.y.mul(2.2).sub(1.2)), 'vImpLado');
+    const vUvImp = varying(vec2(frInst.add(positionGeometry.x).add(0.5).div(uF), positionGeometry.y), 'vImpUv');
+    const vBrumaImp = varying(
+      uBorde.y.greaterThan(0.0).and(max(abs(oInst.x), abs(oInst.z)).greaterThan(uBorde.x))
+        .select(smoothstep(0.12, 0.95, length(aInst).div(max(uBorde.y, 1e-4))).mul(0.62), float(0.0)),
+      'vImpBruma'
+    );
+    const vTinteNode = Fn((_, builder) => (
+      (builder.object && builder.object.instanceColor) ? referenceAttribute('instanceColor', 'vec3') : vec3(1.0)
+    ))();
+    const vTinteImp = varying(vTinteNode, 'vImpTinte');
+    const mvPos = cameraViewMatrix.mul(vec4(wInst, 1.0));
+    const vDistImp = varying(mvPos.z.negate(), 'vImpDist');
+
+    mat.vertexNode = cameraProjectionMatrix.mul(mvPos);
+    mat.colorNode = Fn(() => {
+      const c = uMapa.sample(vUvImp);
+      If(c.a.lessThan(0.5), () => { Discard(); });
+      const col = c.rgb.div(max(c.a, 0.001)).mul(vTinteImp).toVar();
+      const nCopa = normalize(vec3(vLadoImp, sqrt(max(0.05, float(1.0).sub(dot(vLadoImp, vLadoImp))))));
+      col.mulAssign(float(0.82).add(smoothstep(-0.7, 0.9, dot(nCopa, vSolImp)).mul(0.36)));
+      If(uDesatFrio.greaterThan(0.001), () => {
+        col.assign(desatFrioTSL(col, uDesatFrio));
+      });
+      return col.mul(uLuz).mul(mix(0.8, 1.0, smoothstep(0.55, 0.95, uLuz)));
+    })();
+    mat.outputNode = Fn(() => {
+      const rgb = output.rgb.toVar();
+      If(uFogOn.equal(1), () => {
+        const f = clamp(vDistImp.sub(uFogNear).div(max(uFogFar.sub(uFogNear), 1e-4)), 0.0, 1.0);
+        rgb.assign(mix(rgb, uFogColor, f));
+      }).ElseIf(uFogOn.equal(2), () => {
+        const d = uFogDensity.mul(vDistImp);
+        const f = float(1.0).sub(d.mul(d).negate().exp());
+        rgb.assign(mix(rgb, uFogColor, clamp(f, 0.0, 1.0)));
+      });
+      rgb.assign(mix(rgb, uFogColor, vBrumaImp));
+      return vec4(rgb, 1.0);
+    })();
+
     const geo = new THREE.PlaneGeometry(1, 1).translate(0, 0.5, 0);
     return { mat, geo, rt };
   }

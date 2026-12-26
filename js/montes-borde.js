@@ -126,10 +126,10 @@ export class MontesBorde {
       this.mezcla = crearMezcla(R);
       actualizarMezcla(this.mezcla, falso, { i0: 0, i1: R - 1, j0: 0, j1: R - 1 }, rango);
       o.suelos.pedirCapas(this.mezcla.userData.capas);
-      this.material = materialTerreno(o.suelos, this.mezcla, falso, { calidad: o.calidad, montes: true });
+      this.material = materialTerreno(o.suelos, this.mezcla, falso, { calidad: o.calidad, montes: true, compartidos: uT, propios: PROPIOS });
       const u = this.material.userData.u;
       for (const k in uT) if (!PROPIOS.has(k)) u[k] = uT[k]; // luz, bruma, nubes y tiempo: los del terreno
-    } else this.material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96 });
+    } else this.material = new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: 0.96 });
 
     // Malla: filas alrededor del mapa, cada vez más separadas. La primera se mete bajo el borde para que no haya rendijas
     const paso = Math.max(1, Math.ceil((r - 1) / (baja ? 128 : 256))), q = Math.floor((r - 1) / paso), n = 4 * q, filas = [-p, 0];

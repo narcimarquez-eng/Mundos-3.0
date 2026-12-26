@@ -1,5 +1,11 @@
 // Fauna ambiental ligera, portales mágicos de teletransporte y cofres del tesoro interactivos
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, float, vec2, vec3, vec4, uniform, varying, attribute, uv,
+  positionLocal, positionGeometry, positionView,
+  abs, dot, length, exp, pow, atan, sin, cos, max, min, clamp as clampTSL, mix, smoothstep
+} from 'three/tsl';
+import { ruido2TSL, crearGeometriaSpritesInstanciados } from '../tsl-ayuda.js';
 import { crearMaterialPolyHaven } from '../fotorrealismo.js';
 import { Carpinteria, materialMadera, ROBLE } from './carpinteria.js';
 import { E, _texturasMusgoReal, _geosVegetacionRuina, clamp, prepararGeoDetalle, prepararGeoBaseMusgo, crearRnd, texturaBruma, _crearMaterialMetalForjado } from './comun.js';
@@ -107,46 +113,44 @@ export function crearFaunaReal(el, ctx) {
       fases[i] = rnd() * 6.283;
       tams[i] = 0.85 + rnd() * 0.85;
     }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('aFase', new THREE.BufferAttribute(fases, 1));
-    geo.setAttribute('aTam', new THREE.BufferAttribute(tams, 1));
+    const geo = crearGeometriaSpritesInstanciados(n, [
+      ['aPos', pos, 3],
+      ['aFase', fases, 1],
+      ['aTam', tams, 1]
+    ]);
+    const uTiempoLuc = tiempoU.isNode ? tiempoU : uniform(tiempoU.value || 0).onFrameUpdate(() => tiempoU.value || 0);
+    const uBrilloDia = uniform(1.0);
+    const aPos = attribute('aPos', 'vec3');
+    const aFase = attribute('aFase', 'float');
+    const aTam = attribute('aTam', 'float');
+    const pOsc = sin(uTiempoLuc.mul(2.4).add(aFase)).mul(sin(uTiempoLuc.mul(0.95).add(aFase.mul(1.7)))).mul(0.5).add(0.5);
+    const pulsoLuc = float(0.25).add(pow(clampTSL(pOsc, 0.0, 1.0), 1.6).mul(0.75));
+    const vPulsoLuc = varying(pulsoLuc, 'vLucPulso');
 
-    const mat = new THREE.ShaderMaterial({
+    const mat = new THREE.SpriteNodeMaterial({
       transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-      uniforms: {
-        uTiempo: tiempoU,
-        uBrilloDia: { value: 1.0 }
-      },
-      vertexShader: `
-        attribute float aFase;
-        attribute float aTam;
-        uniform float uTiempo;
-        varying float vPulso;
-        void main() {
-          float p = 0.5 + 0.5 * sin(uTiempo * 2.4 + aFase) * sin(uTiempo * 0.95 + aFase * 1.7);
-          vPulso = 0.25 + 0.75 * pow(clamp(p, 0.0, 1.0), 1.6);
-          vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = clamp((130.0 * aTam * (0.7 + 0.45 * vPulso)) / max(1.5, -mv.z), 3.0, 22.0);
-          gl_Position = projectionMatrix * mv;
-        }
-      `,
-      fragmentShader: `
-        uniform float uBrilloDia;
-        varying float vPulso;
-        void main() {
-          vec2 d = gl_PointCoord - 0.5;
-          float r2 = dot(d, d) * 4.0;
-          if (r2 > 1.0) discard;
-          float core = exp(-r2 * 4.8);
-          float halo = exp(-r2 * 1.8) * 0.55;
-          vec3 col = mix(vec3(0.55, 0.96, 0.28), vec3(1.0, 0.98, 0.65), core);
-          float alpha = clamp((core + halo) * vPulso * uBrilloDia, 0.0, 1.0);
-          gl_FragColor = vec4(col * 1.35, alpha);
-        }
-      `
+      sizeAttenuation: true, toneMapped: false, fog: false
     });
-    const pts = new THREE.Points(geo, mat);
+    mat.positionNode = aPos;
+    mat.scaleNode = clampTSL(aTam.mul(float(0.7).add(pulsoLuc.mul(0.45))).mul(0.16), 0.06, 0.34);
+    const resLuc = Fn(() => {
+      const d = uv().sub(0.5);
+      const r2 = dot(d, d).mul(4.0);
+      If(r2.greaterThan(1.0), () => { Discard(); });
+      const core = exp(r2.mul(-4.8));
+      const halo = exp(r2.mul(-1.8)).mul(0.55);
+      const col = mix(vec3(0.55, 0.96, 0.28), vec3(1.0, 0.98, 0.65), core);
+      const alpha = clampTSL(core.add(halo).mul(vPulsoLuc).mul(uBrilloDia), 0.0, 1.0);
+      return vec4(col.mul(1.35), alpha);
+    })();
+    mat.colorNode = resLuc.rgb;
+    mat.opacityNode = resLuc.a;
+    mat.uniforms = { uTiempo: uTiempoLuc, uBrilloDia };
+    mat.userData.tslTipo = 'fauna-luciernagas';
+
+    const pts = new THREE.Sprite(mat);
+    pts.geometry = geo;
+    pts.count = n;
     pts.frustumCulled = false;
     pts.renderOrder = 6;
     g.add(pts);
@@ -158,14 +162,14 @@ export function crearFaunaReal(el, ctx) {
     };
     g.userData.animar = (t) => {
       const v = t * velocidad;
-      const arr = geo.attributes.position.array;
+      const arr = geo.attributes.aPos.array;
       for (let i = 0; i < n; i++) {
         const a = ag[i];
         arr[i * 3]     = a.bx + Math.sin(v * a.fx + a.p0) * a.ampX;
         arr[i * 3 + 1] = a.by + Math.sin(v * a.fy + a.p0 * 1.3) * a.ampY;
         arr[i * 3 + 2] = a.bz + Math.cos(v * a.fz + a.p0 * 0.8) * a.ampZ;
       }
-      geo.attributes.position.needsUpdate = true;
+      geo.attributes.aPos.needsUpdate = true;
     };
     g.userData.animar(0);
     return g;
@@ -178,19 +182,18 @@ export function crearFaunaReal(el, ctx) {
     for (let i = 0; i < cantidad; i++) fases[i] = rnd() * 6.283;
     geo.setAttribute('aFase', new THREE.InstancedBufferAttribute(fases, 1));
 
-    const mat = new THREE.MeshStandardMaterial({
+    const mat = new THREE.MeshStandardNodeMaterial({
       color: '#ffffff', roughness: 0.28, metalness: 0.35, side: THREE.DoubleSide
     });
-    mat.onBeforeCompile = sh => {
-      sh.uniforms.uTiempoPez = tiempoU;
-      sh.vertexShader = 'attribute float aFase;\nuniform float uTiempoPez;\n' + sh.vertexShader.replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-         float pesoCola = clamp((0.12 - position.z) * 2.2, 0.0, 1.0);
-         transformed.x += sin(uTiempoPez * 9.5 + aFase - position.z * 7.5) * 0.085 * pesoCola;`
-      );
-    };
-    mat.customProgramCacheKey = () => 'fauna-peces-v1';
+    const uTiempoPez = tiempoU.isNode ? tiempoU : uniform(tiempoU.value || 0).onFrameUpdate(() => tiempoU.value || 0);
+    const aFasePez = attribute('aFase', 'float');
+    mat.positionNode = Fn(() => {
+      const p = positionLocal.toVar();
+      const pesoCola = clampTSL(float(0.12).sub(positionGeometry.z).mul(2.2), 0.0, 1.0);
+      p.x.addAssign(sin(uTiempoPez.mul(9.5).add(aFasePez).sub(positionGeometry.z.mul(7.5))).mul(0.085).mul(pesoCola));
+      return p;
+    })();
+    mat.userData.tslTipo = 'fauna-peces';
 
     const im = new THREE.InstancedMesh(geo, mat, cantidad);
     im.frustumCulled = false;
@@ -248,23 +251,22 @@ export function crearFaunaReal(el, ctx) {
   for (let i = 0; i < cantidad; i++) fases[i] = rnd() * 6.283;
   geo.setAttribute('aFase', new THREE.InstancedBufferAttribute(fases, 1));
 
-  const mat = new THREE.MeshStandardMaterial({
+  const mat = new THREE.MeshStandardNodeMaterial({
     color: '#ffffff', roughness: esMur ? 0.85 : 0.72, metalness: 0.04, side: THREE.DoubleSide
   });
   const freqAla = esMur ? 14.5 : 6.8;
   const ampAla = esMur ? 0.55 : 0.44;
-  mat.onBeforeCompile = sh => {
-    sh.uniforms.uTiempoAve = tiempoU;
-    sh.vertexShader = 'attribute float aFase;\nuniform float uTiempoAve;\n' + sh.vertexShader.replace(
-      '#include <begin_vertex>',
-      `#include <begin_vertex>
-       float span = abs(position.x);
-       float planeo = ${esMur ? '1.0' : 'smoothstep(-0.35, 0.35, sin(uTiempoAve * 0.55 + aFase))'};
-       float bat = sin(uTiempoAve * ${freqAla.toFixed(1)} + aFase) * mix(0.18, 1.0, planeo);
-       transformed.y += span * bat * ${ampAla.toFixed(2)};`
-    );
-  };
-  mat.customProgramCacheKey = () => (esMur ? 'fauna-mur-v1' : 'fauna-ave-v1');
+  const uTiempoAve = tiempoU.isNode ? tiempoU : uniform(tiempoU.value || 0).onFrameUpdate(() => tiempoU.value || 0);
+  const aFaseAve = attribute('aFase', 'float');
+  mat.positionNode = Fn(() => {
+    const p = positionLocal.toVar();
+    const span = abs(positionGeometry.x);
+    const planeo = esMur ? float(1.0) : smoothstep(-0.35, 0.35, sin(uTiempoAve.mul(0.55).add(aFaseAve)));
+    const bat = sin(uTiempoAve.mul(freqAla).add(aFaseAve)).mul(mix(0.18, 1.0, planeo));
+    p.y.addAssign(span.mul(bat).mul(ampAla));
+    return p;
+  })();
+  mat.userData.tslTipo = esMur ? 'fauna-mur' : 'fauna-ave';
 
   const im = new THREE.InstancedMesh(geo, mat, cantidad);
   im.castShadow = !esMur;
@@ -452,68 +454,41 @@ export function crearPortalMagicoReal(el, ctx) {
     }
   }
 
-  // 3) Membrana de vórtice arcano animado (ShaderMaterial GLSL con espiral fluida y halo en bordes)
-  const uTiempo = { value: 0 };
-  const uPulso = { value: 0 };
-  const vShader = `
-    varying vec2 vUv;
-    void main() {
-      vUv = uv;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }
-  `;
-  const fShader = `
-    uniform float uTiempo;
-    uniform float uPulso;
-    uniform vec3 uColorA;
-    uniform vec3 uColorB;
-    varying vec2 vUv;
-    float hash21(vec2 p) {
-      p = fract(p * vec2(123.34, 456.21));
-      p += dot(p, p + 45.32);
-      return fract(p.x * p.y);
-    }
-    float noise(vec2 p) {
-      vec2 i = floor(p), f = fract(p);
-      f = f * f * (3.0 - 2.0 * f);
-      return mix(
-        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
-        f.y
-      );
-    }
-    void main() {
-      vec2 p = vUv * 2.0 - 1.0;
-      float r = length(p);
-      if (r > 1.0) discard;
-      float ang = atan(p.y, p.x);
-      float spiral = ang * 3.0 + r * 9.0 - uTiempo * (3.2 + uPulso * 4.5);
-      float n1 = noise(vec2(spiral * 0.65, r * 5.0 - uTiempo * 1.4));
-      float n2 = noise(vec2(ang * 4.0 - uTiempo * 1.6, r * 8.0 + uTiempo * 2.1));
-      float remolino = 0.5 + 0.5 * sin(spiral + n1 * 3.2);
-      float borde = smoothstep(0.62, 0.97, r) * (1.0 - smoothstep(0.96, 1.0, r));
-      float centro = exp(-r * r * 3.8);
-      vec3 col = mix(uColorA * 0.34, uColorB * 1.02, remolino * 0.65 + n2 * 0.35);
-      col += mix(uColorB, vec3(0.86, 0.96, 1.0), 0.42) * (borde * 0.92 + centro * 0.46 + uPulso * 0.85);
-      col = col / (vec3(1.0) + col * 0.28);
-      float alpha = (0.48 + 0.34 * remolino + borde * 0.45 + centro * 0.25) * (1.0 - smoothstep(0.92, 1.0, r));
-      alpha = clamp(alpha + uPulso * 0.35, 0.0, 0.96);
-      gl_FragColor = vec4(col, alpha);
-    }
-  `;
-  const matVortice = new THREE.ShaderMaterial({
-    uniforms: {
-      uTiempo, uPulso,
-      uColorA: { value: colVortice.clone() },
-      uColorB: { value: colSec.clone() }
-    },
-    vertexShader: vShader,
-    fragmentShader: fShader,
+  // 3) Membrana de vórtice arcano animado (TSL MeshBasicNodeMaterial con espiral fluida y halo en bordes)
+  const uTiempo = uniform(0);
+  const uPulso = uniform(0);
+  const uColorA = uniform(colVortice.clone());
+  const uColorB = uniform(colSec.clone());
+  const matVortice = new THREE.MeshBasicNodeMaterial({
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
-    blending: THREE.AdditiveBlending
+    blending: THREE.AdditiveBlending,
+    toneMapped: false,
+    fog: false
   });
+  const resVortice = Fn(() => {
+    const p = uv().mul(2.0).sub(1.0);
+    const r = length(p);
+    If(r.greaterThan(1.0), () => { Discard(); });
+    const ang = atan(p.y, p.x);
+    const spiral = ang.mul(3.0).add(r.mul(9.0)).sub(uTiempo.mul(float(3.2).add(uPulso.mul(4.5))));
+    const n1 = ruido2TSL(vec2(spiral.mul(0.65), r.mul(5.0).sub(uTiempo.mul(1.4))));
+    const n2 = ruido2TSL(vec2(ang.mul(4.0).sub(uTiempo.mul(1.6)), r.mul(8.0).add(uTiempo.mul(2.1))));
+    const remolino = sin(spiral.add(n1.mul(3.2))).mul(0.5).add(0.5);
+    const borde = smoothstep(0.62, 0.97, r).mul(float(1.0).sub(smoothstep(0.96, 1.0, r)));
+    const centro = exp(r.mul(r).mul(-3.8));
+    const col = mix(uColorA.mul(0.34), uColorB.mul(1.02), remolino.mul(0.65).add(n2.mul(0.35)))
+      .add(mix(uColorB, vec3(0.86, 0.96, 1.0), 0.42).mul(borde.mul(0.92).add(centro.mul(0.46)).add(uPulso.mul(0.85))));
+    const colTM = col.div(vec3(1.0).add(col.mul(0.28)));
+    const alpha0 = float(0.48).add(remolino.mul(0.34)).add(borde.mul(0.45)).add(centro.mul(0.25))
+      .mul(float(1.0).sub(smoothstep(0.92, 1.0, r)));
+    return vec4(colTM, clampTSL(alpha0.add(uPulso.mul(0.35)), 0.0, 0.96));
+  })();
+  matVortice.colorNode = resVortice.rgb;
+  matVortice.opacityNode = resVortice.a;
+  matVortice.uniforms = { uTiempo, uPulso, uColorA, uColorB };
+  matVortice.userData.tslTipo = 'portal-vortice';
 
   const altoVortice = yCentroArco + rArco * 0.82 - yUmbral;
   const geoVortice = new THREE.CircleGeometry(1.0, 36);

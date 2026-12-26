@@ -1,7 +1,9 @@
 // VFX del Modo Aventura: partículas en un único THREE.Points con reserva (brasas, polvo dorado, luciérnagas,
 // chispas de impacto), estelas de espada, telegrafiados en el suelo, ondas, pilares de luz de los Sellos,
 // arcos hacia el Portal y barreras arcanas. Todo con materiales aditivos emisivos (toneMapped: false → bloom).
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { Fn, If, Discard, uniform, texture, attribute, varying, uv, vec4 } from 'three/tsl';
+import { crearGeometriaSpritesInstanciados } from '../../../js/tsl-ayuda.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 
 const MAX_PART = 2200;
@@ -79,23 +81,42 @@ export class VFX {
     this.pTamBase = new Float32Array(MAX_PART);
     this.pGrav = new Float32Array(MAX_PART);
     this.pBase = new Float32Array(MAX_PART * 3);
-    g.setAttribute('position', new THREE.BufferAttribute(this.pPos, 3).setUsage(THREE.DynamicDrawUsage));
-    g.setAttribute('color', new THREE.BufferAttribute(this.pCol, 3).setUsage(THREE.DynamicDrawUsage));
-    g.setAttribute('tam', new THREE.BufferAttribute(this.pTam, 1).setUsage(THREE.DynamicDrawUsage));
-    const m = new THREE.ShaderMaterial({
-      uniforms: { mapa: { value: this._texPunto }, escalaPx: { value: 600 } },
-      vertexShader: `uniform float escalaPx; attribute float tam; varying vec3 vCol; void main(){ vCol = color; vec4 mv = modelViewMatrix * vec4(position,1.0); gl_PointSize = tam * escalaPx / max(0.5, -mv.z); gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: `uniform sampler2D mapa; varying vec3 vCol; void main(){ vec4 t = texture2D(mapa, gl_PointCoord); if (t.a < 0.02) discard; gl_FragColor = vec4(vCol * t.a, t.a); }`,
-      vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending
+    const gPart = crearGeometriaSpritesInstanciados(MAX_PART, [
+      ['aPos', this.pPos, 3],
+      ['aCol', this.pCol, 3],
+      ['tam', this.pTam, 1]
+    ]);
+    gPart.attributes.aPos.setUsage(THREE.DynamicDrawUsage);
+    gPart.attributes.aCol.setUsage(THREE.DynamicDrawUsage);
+    gPart.attributes.tam.setUsage(THREE.DynamicDrawUsage);
+    const tMapa = texture(this._texPunto);
+    const uEscalaPx = uniform(600);
+    const vCol = varying(attribute('aCol', 'vec3'), 'vVfxCol');
+    const m = new THREE.SpriteNodeMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      sizeAttenuation: true, toneMapped: false, fog: false
     });
-    this.puntos = new THREE.Points(g, m);
+    m.positionNode = attribute('aPos', 'vec3');
+    m.scaleNode = attribute('tam', 'float').mul(0.85);
+    const resP = Fn(() => {
+      const t = tMapa.sample(uv());
+      If(t.a.lessThan(0.02), () => { Discard(); });
+      return vec4(vCol.mul(t.a), t.a);
+    })();
+    m.colorNode = resP.rgb;
+    m.opacityNode = resP.a;
+    m.uniforms = { mapa: tMapa, escalaPx: uEscalaPx };
+    m.userData.tslTipo = 'cronicas-vfx-particulas';
+    this.puntos = new THREE.Sprite(m);
+    this.puntos.geometry = gPart;
+    this.puntos.count = MAX_PART;
     this.puntos.frustumCulled = false;
     this.puntos.renderOrder = 5;
     this.grupo.add(this.puntos);
     this._sigP = 0;
   }
 
-  setAltoPantalla(px) { this.puntos.material.uniforms.escalaPx.value = px * 0.85; }
+  setAltoPantalla(px) { if (this.puntos.material.uniforms?.escalaPx) this.puntos.material.uniforms.escalaPx.value = px * 0.85; }
 
   emitir(x, y, z, opts) {
     const o = opts || {};
@@ -145,7 +166,7 @@ export class VFX {
       this.pCol[i * 3] = this.pBase[i * 3] * f; this.pCol[i * 3 + 1] = this.pBase[i * 3 + 1] * f; this.pCol[i * 3 + 2] = this.pBase[i * 3 + 2] * f;
     }
     const g = this.puntos.geometry;
-    g.attributes.position.needsUpdate = true; g.attributes.color.needsUpdate = true; g.attributes.tam.needsUpdate = true;
+    g.attributes.aPos.needsUpdate = true; g.attributes.aCol.needsUpdate = true; g.attributes.tam.needsUpdate = true;
   }
 
   // Partículas ambientales alrededor de la cámara según la región

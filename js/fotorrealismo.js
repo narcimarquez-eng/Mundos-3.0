@@ -1,7 +1,12 @@
 // Motor de los 5 pilares del fotorrealismo compartido por el Editor, el Visor, el Creador de Pueblos
 // y cualquier juego que cargue Escena3D + escenario-core.js.
 // Cada pilar puede activarse o desactivarse por separado, o alternar en bloque (Sin Realismo vs Fotorrealista).
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, float, vec2, vec3, vec4, uniform, varying, uv, positionLocal,
+  dot, normalize, clamp, mix, smoothstep, pow, max, sin
+} from 'three/tsl';
+import { ruido2TSL, conUniformsCompat } from './tsl-ayuda.js';
 import { PBR_LOCALES } from './pbr-locales.js';
 
 export const PILARES_DEFECTO = Object.freeze({
@@ -9,9 +14,9 @@ export const PILARES_DEFECTO = Object.freeze({
   pbr: true,              // 2. Materiales PBR reales (Poly Haven 2K + caché IndexedDB + respaldo Canvas + uv2/aoMap)
   geometria: true,        // 3. Geometría orgánica / biselada (ExtrudeGeometry + InstancedMesh + sombras de contacto AO)
   atmosfera: true,        // 4. Atmósfera y escala física (FogExp2 acoplada al horizonte + bruma y haces volumétricos de fondo)
-  post: true,             // 5. Cámara y postprocesado (ACESFilmic + SRGB + PCFShadowMap + EffectComposer)
+  post: true,             // 5. Cámara y postprocesado (ACESFilmic + SRGB + PCFShadowMap + RenderPipeline)
   csm: true,              // Sombras en cascada (3 cascadas con texel-snapping para mundos de 1–8 km)
-  bloom: true,            // Bloom sutil en EffectComposer (farolas, agua, atardeceres)
+  bloom: true,            // Bloom sutil en RenderPipeline (farolas, agua, atardeceres)
   ssao: false,            // Oclusión ambiental en pantalla (SSAO; activo en perfil Cinematográfico)
   perfil: 'equilibrado',  // 'movil' | 'equilibrado' | 'cinematografico'
   packPbr: 'auto',        // 'auto' (según bioma) | 'templado' | 'mediterraneo' | 'desierto' | 'nevado' | 'volcanico' | 'otono'
@@ -111,43 +116,29 @@ export function esSinRealismo(p) {
 export function crearPMREMProcedural(renderer, opts) {
   opts = opts || {};
   const pmrem = new THREE.PMREMGenerator(renderer);
-  pmrem.compileEquirectangularShader();
   const escena = new THREE.Scene();
-  const cCielo = new THREE.Color(opts.colorCielo || '#6cb4ee');
-  const cHoriz = new THREE.Color(opts.colorHorizonte || '#d8e6f2');
-  const cSuelo = new THREE.Color(opts.colorSuelo || '#6b5b47');
-  const cSol = new THREE.Color(opts.colorSol || '#fff1d0');
-  const dirSol = (opts.dirSol ? opts.dirSol.clone() : new THREE.Vector3(0.65, 0.45, 0.55)).normalize();
+  const uCielo = uniform(new THREE.Color(opts.colorCielo || '#6cb4ee'));
+  const uHoriz = uniform(new THREE.Color(opts.colorHorizonte || '#d8e6f2'));
+  const uSuelo = uniform(new THREE.Color(opts.colorSuelo || '#6b5b47'));
+  const uSol = uniform(new THREE.Color(opts.colorSol || '#fff1d0'));
+  const uDirSol = uniform((opts.dirSol ? opts.dirSol.clone() : new THREE.Vector3(0.65, 0.45, 0.55)).normalize());
 
-  const mat = new THREE.ShaderMaterial({
+  const vDir = varying(normalize(positionLocal), 'vPmremDir');
+  const mat = new THREE.MeshBasicNodeMaterial({
     side: THREE.BackSide,
     depthWrite: false,
-    uniforms: {
-      uCielo: { value: cCielo },
-      uHoriz: { value: cHoriz },
-      uSuelo: { value: cSuelo },
-      uSol: { value: cSol },
-      uDirSol: { value: dirSol }
-    },
-    vertexShader: /* glsl */`
-      varying vec3 vDir;
-      void main() {
-        vDir = normalize(position);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }`,
-    fragmentShader: /* glsl */`
-      uniform vec3 uCielo, uHoriz, uSuelo, uSol, uDirSol;
-      varying vec3 vDir;
-      void main() {
-        vec3 d = normalize(vDir);
-        vec3 col = d.y >= 0.0
-          ? mix(uHoriz, uCielo, pow(clamp(d.y, 0.0, 1.0), 0.55))
-          : mix(uHoriz, uSuelo, pow(clamp(-d.y, 0.0, 1.0), 0.45));
-        float s = max(dot(d, normalize(uDirSol)), 0.0);
-        col += uSol * (pow(s, 14.0) * 0.45 + pow(s, 180.0) * 2.4);
-        gl_FragColor = vec4(col, 1.0);
-      }`
+    fog: false
   });
+  mat.colorNode = Fn(() => {
+    const d = normalize(vDir);
+    const colArriba = mix(uHoriz, uCielo, pow(clamp(d.y, 0.0, 1.0), 0.55));
+    const colAbajo = mix(uHoriz, uSuelo, pow(clamp(d.y.negate(), 0.0, 1.0), 0.45));
+    const col = d.y.greaterThanEqual(0.0).select(colArriba, colAbajo);
+    const s = max(dot(d, normalize(uDirSol)), 0.0);
+    return col.add(uSol.mul(pow(s, 14.0).mul(0.45).add(pow(s, 180.0).mul(2.4))));
+  })();
+  mat.userData.tslTipo = 'pmrem-procedural';
+  conUniformsCompat(mat, { uCielo, uHoriz, uSuelo, uSol, uDirSol });
   const domo = new THREE.Mesh(new THREE.SphereGeometry(40, 32, 16), mat);
   escena.add(domo);
 
@@ -1334,55 +1325,47 @@ export function crearAtmosferaVolumetrica(radio) {
   grupo.userData.esAtmosferaVol = true;
 
   const u = {
-    uTiempo: { value: 0 },
-    uColorHoriz: { value: new THREE.Color('#c8dced') },
-    uColorSol: { value: new THREE.Color('#ffe8be') },
-    uDirSol: { value: new THREE.Vector3(0.5, 0.4, 0.5).normalize() },
-    uIntensidad: { value: 0.55 }
+    uTiempo: uniform(0),
+    uColorHoriz: uniform(new THREE.Color('#c8dced')),
+    uColorSol: uniform(new THREE.Color('#ffe8be')),
+    uDirSol: uniform(new THREE.Vector3(0.5, 0.4, 0.5).normalize()),
+    uIntensidad: uniform(0.55)
   };
 
-  // 1) Banda de bruma atmosférica suave solo en el fondo / horizonte
-  const matBruma = new THREE.ShaderMaterial({
-    uniforms: u,
+  // 1) Banda de bruma atmosférica suave solo en el fondo / horizonte (TSL)
+  const vDir = varying(normalize(positionLocal), 'vAtmoDir');
+  const matBruma = new THREE.MeshBasicNodeMaterial({
     transparent: true,
     depthWrite: false,
     side: THREE.BackSide,
-    fog: false,
-    vertexShader: /* glsl */`
-      varying vec2 vUv;
-      varying vec3 vDir;
-      void main() {
-        vUv = uv;
-        vDir = normalize(position);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }`,
-    fragmentShader: /* glsl */`
-      uniform float uTiempo, uIntensidad;
-      uniform vec3 uColorHoriz, uColorSol, uDirSol;
-      varying vec2 vUv;
-      varying vec3 vDir;
-      float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-      float noise(vec2 p) {
-        vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-        return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-                   mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
-      }
-      void main() {
-        // Banda suave concentrada en el tercio inferior sobre el horizonte
-        float banda = smoothstep(0.0, 0.22, vUv.y) * (1.0 - smoothstep(0.28, 0.88, vUv.y));
-        vec2 uvN = vec2(vUv.x * 10.0 + uTiempo * 0.015, vUv.y * 3.0);
-        float capa1 = noise(uvN);
-        float capa2 = noise(uvN * 2.3 - vec2(uTiempo * 0.025, 0.0));
-        float bruma = (0.55 + 0.45 * (capa1 * 0.65 + capa2 * 0.35)) * banda;
-        float haciaSol = pow(max(dot(normalize(vDir), normalize(uDirSol)), 0.0), 4.0);
-        // Haces volumétricos sutiles solo hacia el cuadrante solar en el fondo
-        float haz = sin(vUv.x * 62.8318 + uTiempo * 0.08) * 0.5 + 0.5;
-        float haces = pow(haz, 2.2) * pow(max(dot(normalize(vDir), normalize(uDirSol)), 0.0), 6.0) * (1.0 - smoothstep(0.55, 0.98, vUv.y));
-        vec3 col = mix(uColorHoriz, uColorSol, clamp(haciaSol * 0.65 + haces * 0.5, 0.0, 0.85));
-        float alfa = clamp((bruma * 0.24 + haces * 0.16) * uIntensidad, 0.0, 0.36);
-        gl_FragColor = vec4(col, alfa);
-      }`
+    fog: false
   });
+  matBruma.colorNode = Fn(() => {
+    const vUv = uv();
+    const d = normalize(vDir);
+    const dSol = normalize(u.uDirSol);
+    const nds = max(dot(d, dSol), 0.0);
+    const haciaSol = pow(nds, 4.0);
+    const haz = sin(vUv.x.mul(62.8318).add(u.uTiempo.mul(0.08))).mul(0.5).add(0.5);
+    const haces = pow(haz, 2.2).mul(pow(nds, 6.0)).mul(float(1.0).sub(smoothstep(0.55, 0.98, vUv.y)));
+    return mix(u.uColorHoriz, u.uColorSol, clamp(haciaSol.mul(0.65).add(haces.mul(0.5)), 0.0, 0.85));
+  })();
+  matBruma.opacityNode = Fn(() => {
+    const vUv = uv();
+    const d = normalize(vDir);
+    const dSol = normalize(u.uDirSol);
+    const nds = max(dot(d, dSol), 0.0);
+    const banda = smoothstep(0.0, 0.22, vUv.y).mul(float(1.0).sub(smoothstep(0.28, 0.88, vUv.y)));
+    const uvN = vec2(vUv.x.mul(10.0).add(u.uTiempo.mul(0.015)), vUv.y.mul(3.0));
+    const capa1 = ruido2TSL(uvN);
+    const capa2 = ruido2TSL(uvN.mul(2.3).sub(vec2(u.uTiempo.mul(0.025), 0.0)));
+    const bruma = float(0.55).add(capa1.mul(0.65).add(capa2.mul(0.35)).mul(0.45)).mul(banda);
+    const haz = sin(vUv.x.mul(62.8318).add(u.uTiempo.mul(0.08))).mul(0.5).add(0.5);
+    const haces = pow(haz, 2.2).mul(pow(nds, 6.0)).mul(float(1.0).sub(smoothstep(0.55, 0.98, vUv.y)));
+    return clamp(bruma.mul(0.24).add(haces.mul(0.16)).mul(u.uIntensidad), 0.0, 0.36);
+  })();
+  matBruma.userData.tslTipo = 'atmosfera-volumetrica';
+  conUniformsCompat(matBruma, u);
 
   const cilindro = new THREE.Mesh(new THREE.CylinderGeometry(R, R, R * 0.42, 48, 1, true), matBruma);
   cilindro.position.y = R * 0.12;

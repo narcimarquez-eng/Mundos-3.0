@@ -3,7 +3,9 @@
 // pequeño andan según Escenario.estadoPeligro; un juego puede llevarlas él con g.userData.criatura.poner(estado):
 //   { x, y, z, dir: 1 | -1 (hacia ±X), anim: 'quieto' | 'andar' | 'correr' | 'volar' | 'planear' | 'alerta' | 'ataque' | 'golpe' | 'muere',
 //     vel: m/s, giroCamara: rad, opacidad: 0-1, tinte: 0-1 (destello blanco) }
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { Fn, vec3, uniform, materialColor, dot, pow, clamp, mix } from 'three/tsl';
+import { convertirANodeMaterial } from './tsl-ayuda.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 
 export const RUTA_CRIATURAS = 'assets/models/criaturas/';
@@ -37,15 +39,14 @@ export function crearSombraBajo(ancho, fondo, opacidad = 0.55) {
 
 // Cambia el color del modelo por otro conservando el dibujo de su textura (claros y oscuros)
 function recolorear(mat, color) {
-  const u = { value: new THREE.Color(color) };
-  mat.onBeforeCompile = s => {
-    s.uniforms.uRecolor = u;
-    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nuniform vec3 uRecolor;')
-      .replace('#include <color_fragment>', `#include <color_fragment>
-      float cLuz = dot(diffuseColor.rgb, vec3(0.45, 0.4, 0.15)); // los rojos pesan más: son las escamas claras
-      diffuseColor.rgb = mix(uRecolor * 0.16, mix(uRecolor, vec3(1.0), 0.35), clamp(pow(cLuz * 3.4, 0.8), 0.0, 1.0));`);
-  };
-  mat.customProgramCacheKey = () => 'criatura-recolor';
+  const m = convertirANodeMaterial(mat, THREE.MeshStandardNodeMaterial);
+  const uRecolor = uniform(new THREE.Color(color));
+  m.colorNode = Fn(() => {
+    const cLuz = dot(materialColor.rgb, vec3(0.45, 0.4, 0.15)); // los rojos pesan más: son las escamas claras
+    return mix(uRecolor.mul(0.16), mix(uRecolor, vec3(1.0), 0.35), clamp(pow(cLuz.mul(3.4).max(0.0), 0.8), 0.0, 1.0));
+  })();
+  m.userData.tslTipo = 'criatura-recolor';
+  return m;
 }
 
 // ctx: { cargarModelo }. p: props del peligro (criatura, altura, tinteColor o recolor). Devuelve un grupo con userData.criatura
@@ -64,7 +65,7 @@ export function crearCriatura(ctx, p) {
     o.traverse(q => {
       if (!q.isMesh) return;
       q.castShadow = q.receiveShadow = true; q.frustumCulled = false;
-      const copia = mt => { if (!propios.has(mt)) { const k = mt.clone(); if (p.recolor) recolorear(k, p.recolor); else if (p.tinteColor) k.color.multiply(new THREE.Color(p.tinteColor)); k.userData.emisivo = k.emissive ? k.emissive.clone() : null; k.userData.fuerza = k.emissiveIntensity; propios.set(mt, k); est.mats.push(k); } return propios.get(mt); };
+      const copia = mt => { if (!propios.has(mt)) { let k = mt.clone(); if (p.recolor) k = recolorear(k, p.recolor); else if (p.tinteColor) k.color.multiply(new THREE.Color(p.tinteColor)); k.userData.emisivo = k.emissive ? k.emissive.clone() : null; k.userData.fuerza = k.emissiveIntensity; propios.set(mt, k); est.mats.push(k); } return propios.get(mt); };
       q.material = Array.isArray(q.material) ? q.material.map(copia) : copia(q.material);
     });
     o.scale.multiplyScalar(s); o.position.y = -caja.min.y * s;

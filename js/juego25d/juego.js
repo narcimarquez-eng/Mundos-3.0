@@ -3,7 +3,7 @@
 // El juego solo añade: el robot (GLB con animaciones), la física 2D del carril, la cámara lateral y las reglas.
 //
 // URL: ?nivel=1|2|3, ?semilla=N, ?id=<escenario guardado en el editor>, ?calidad=baja|media|alta (si no, la de rendimiento.html), ?jugar (sin portada), ?debug
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { Escena3D } from '../escena-3d.js';
 import { Fisica2D, crearCuerpo } from './fisica.mjs';
 import { Jugador } from './jugador.js';
@@ -15,6 +15,8 @@ import { Jefe } from './jefe.mjs';
 import { ponerContorno, SombraRobot, Estela, Escudo, Fantasma, BolasHielo, crearAmbiente } from './visuales.js';
 import { crearCriatura } from '../criaturas.js';
 import { leerProgreso, guardarResultado, contarEstrellas, guardarRastro, leerRastro, puntoRastro, PASO_RASTRO, META_MONEDAS } from './progreso.mjs';
+import { crearRendererWebGPU } from '../motor-webgpu.js';
+import { copiarNodosTSL } from '../tsl-ayuda.js';
 
 const E = window.Escenario, P = window.Plataformas25D, A = window.Almacen;
 const $ = id => document.getElementById(id);
@@ -40,10 +42,10 @@ const TEXTO_CARGA = { 1: 'Generando el valle…', 2: 'Llenando el río…', 3: '
 let NIVEL = NIVELES.find(n => n.n === +qs.get('nivel')) || NIVELES[0];
 
 // ---------------------------------------------------------------------------
-// Three.js
+// Three.js WebGPU
 // ---------------------------------------------------------------------------
 const lienzo = $('lienzo');
-const renderer = new THREE.WebGLRenderer({ antialias: CALIDAD !== 'baja', powerPreference: 'high-performance' });
+const renderer = await crearRendererWebGPU({ antialias: CALIDAD !== 'baja', powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, CALIDAD === 'alta' ? 2 : 1.5));
 renderer.shadowMap.enabled = CALIDAD !== 'baja';
 renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -536,9 +538,8 @@ function cortarCuevas() {
       let k = clones.get(m);
       if (!k) {
         k = m.clone();
-        // el sombreado propio de la piedra (onBeforeCompile) no lo copia clone()
-        if (propio(m, 'onBeforeCompile')) k.onBeforeCompile = m.onBeforeCompile;
-        if (propio(m, 'customProgramCacheKey')) k.customProgramCacheKey = m.customProgramCacheKey;
+        // Los nodos TSL del material (si los tiene) no siempre los copia clone()
+        copiarNodosTSL(k, m);
         k.clippingPlanes = [plano];
         clones.set(m, k);
       }

@@ -5,7 +5,17 @@
 // transiciones sean suaves) y los caminos llevan su capa por vértice. Se repiten en metros y se muestrean dos veces
 // a escalas distintas para que no se note la repetición.
 import { cantidadDetalle, calva, bosquesConHojas, hojarasca, firmaDetalle } from './detalle-suelo.js';
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Loop, Break, Continue, Discard, struct, array,
+  float, int, vec2, vec3, vec4, ivec2, mat2,
+  uniform, texture, varying, attribute, uv,
+  positionWorld, normalWorldGeometry, normalViewGeometry, cameraPosition, cameraViewMatrix, output,
+  dFdx, dFdy, abs, dot, cross, normalize, length, floor, fract,
+  sqrt, sin, cos, pow, min, max, clamp, mix, smoothstep, sign,
+  transformNormalToView
+} from 'three/tsl';
+import { uniformArrayCompat, aLinealTSL } from './tsl-ayuda.js';
 
 const E = window.Escenario;
 const rutaMundos = r => (typeof r === 'string' && r && !/^([a-z][a-z0-9+.-]*:|\/)/i.test(r) ? (globalThis.MUNDOS_BASE || '') : '') + r; // MUNDOS_BASE: carpeta de esta copia (p. ej. 'vendor/mundos/')
@@ -521,534 +531,719 @@ export function actualizarMezcla(mezcla, esc, reg, rango) {
   mezcla.needsUpdate = true;
 }
 
-// MEJORA 3: Terreno Triplanar PBR completo (normal + roughness + AO + mezcla por altura / height-blending)
-// Búsqueda en el mapa de sombras de nubes de AllWeatherJS (copia de shadowLookup en js/vendor/allweatherjs/clouds/sunbeams.js).
-// Sin cielo volumétrico uNubesAW = 0 y no se muestrea; el muestreador lleva una textura vacía para que el programa valga.
-const GLSL_SOMBRA_NUBES_AW = `
-uniform sampler2D cloudShadeMap;
-uniform vec3 cloudCentre, cloudAxisU, cloudAxisV;
-uniform float cloudStrength;
-float cloudShadow(vec3 p) {
-  vec3 v = p - cloudCentre;
-  vec2 uv = vec2(dot(v, cloudAxisU), dot(v, cloudAxisV));
-  float nearGrid = 1. - smoothstep(.428, .495, max(abs(uv.x), abs(uv.y)));
-  return cloudStrength * nearGrid * textureLod(cloudShadeMap, uv + .5, .65).r;
-}
-`;
+// MEJORA 3: Terreno Triplanar PBR completo en TSL (normal + roughness + AO + mezcla por altura / height-blending)
+// Compatible con WGSL (WebGPU) y GLSL (WebGLBackend).
 
-// opts: { calidad, montes, sombraArboles: vegetacion.sombras (js/vegetacion.js) }
+const MuestraTSL = struct({ ch: 'vec4', np: 'vec4' });
+const TerrenoOutTSL = struct({ col: 'vec3', nPert: 'vec3', nTri: 'vec3', rough: 'float', mojado: 'float' });
+const CaminoOutTSL = struct({ col: 'vec3', alfa: 'float', nPert: 'vec2', rough: 'float', pesoTierra: 'float', charco: 'float' });
+const RupturaTSL = struct({ uv2: 'vec2', peso: 'float' });
+
+const GIRO_SUELO = mat2(0.8, -0.6, 0.6, 0.8);
+const GIRO_INV_SUELO = mat2(0.8, 0.6, -0.6, 0.8);
+
+function crearHelpersSuelo(uCapasNode, uCapasNormNode, uRuidoNode) {
+  const ruidoSuelo = Fn(([p]) => {
+    const i = floor(p);
+    const f = p.sub(i).toVar();
+    f.assign(f.mul(f).mul(float(3.0).sub(f.mul(2.0))));
+    const ic = ivec2(i.x.toInt(), i.y.toInt()).bitAnd(255);
+    const h = uRuidoNode.load(ic);
+    return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);
+  });
+
+  const pendienteRuido = Fn(([p]) => {
+    const i = floor(p);
+    const f = p.sub(i);
+    const s = f.mul(f).mul(float(3.0).sub(f.mul(2.0)));
+    const d = f.mul(6.0).mul(float(1.0).sub(f));
+    const ic = ivec2(i.x.toInt(), i.y.toInt()).bitAnd(255);
+    const h = uRuidoNode.load(ic);
+    return d.mul(vec2(mix(h.y.sub(h.x), h.w.sub(h.z), s.y), mix(h.z.sub(h.x), h.w.sub(h.y), s.x)));
+  });
+
+  const fbmSuelo = Fn(([p]) => {
+    return ruidoSuelo(p).mul(0.62).add(ruidoSuelo(p.mul(2.13).add(vec2(7.3, 13.1))).mul(0.38));
+  });
+
+  const escalaCapa = Fn(([capa]) => {
+    const r = float(1.0).toVar();
+    If(capa.lessThan(0.5), () => { r.assign(2.6); })
+      .ElseIf(capa.lessThan(2.5).or(abs(capa.sub(9.0)).lessThan(0.5)).or(abs(capa.sub(14.0)).lessThan(0.5)), () => { r.assign(2.0); })
+      .ElseIf(abs(capa.sub(13.0)).lessThan(0.5), () => { r.assign(3.4); })
+      .ElseIf(abs(capa.sub(8.0)).lessThan(0.5), () => { r.assign(1.33); })
+      .ElseIf(abs(capa.sub(12.0)).lessThan(0.5), () => { r.assign(1.6); });
+    return r;
+  });
+
+  const rupturaCapa = Fn(([uvIn]) => {
+    const warp = vec2(
+      ruidoSuelo(uvIn.mul(0.19).add(3.1)),
+      ruidoSuelo(uvIn.mul(0.19).sub(8.7))
+    ).sub(0.5).mul(0.42);
+    const uv2 = GIRO_SUELO.mul(uvIn.mul(0.31).add(warp)).add(vec2(0.37, 0.19));
+    const peso = mix(0.16, 0.84, smoothstep(0.18, 0.82, fbmSuelo(uvIn.mul(0.22).add(vec2(5.4, -2.9)))));
+    return RupturaTSL(uv2, peso);
+  });
+
+  const sampleCapasGrad = (texArr, uvCoord, capa, dx, dy) =>
+    texArr.sample(uvCoord).depth(capa).grad(dx, dy);
+
+  const muestraCapaH = Fn(([capa, uvIn, dxIn, dyIn, ruptura]) => {
+    const eC = escalaCapa(capa);
+    const uvS = uvIn.mul(eC);
+    const dx = dxIn.mul(eC);
+    const dy = dyIn.mul(eC);
+    const a = sampleCapasGrad(uCapasNode, uvS, capa, dx, dy).toVar();
+    If(ruptura.greaterThanEqual(0.5), () => {
+      const rup = rupturaCapa(uvS);
+      const a2 = sampleCapasGrad(uCapasNode, rup.get('uv2'), capa, GIRO_SUELO.mul(dx).mul(0.31), GIRO_SUELO.mul(dy).mul(0.31));
+      a.assign(mix(a, a2, rup.get('peso')));
+    });
+    return vec4(aLinealTSL(a.rgb), a.a);
+  });
+
+  const muestraCapa = (capa, uvIn, dxIn, dyIn, ruptura) =>
+    muestraCapaH(capa, uvIn, dxIn, dyIn, ruptura).rgb;
+
+  const muestraCompleta = Fn(([capa, uvIn, dxIn, dyIn, rupturaIn, conRelieve]) => {
+    const eC = escalaCapa(capa);
+    const uvS = uvIn.mul(eC);
+    const dx = dxIn.mul(eC);
+    const dy = dyIn.mul(eC);
+    const ruptura = rupturaIn.toVar();
+    If(abs(capa.sub(12.0)).lessThan(0.5).or(abs(capa.sub(15.0)).lessThan(0.5)), () => {
+      ruptura.assign(0.0);
+    });
+    const lx = length(dx);
+    const ly = length(dy);
+    const mayor = max(max(lx, ly), 1e-7);
+    const ch = sampleCapasGrad(uCapasNode, uvS, capa, dx, dy).toVar();
+    const np = vec4(0.0).toVar();
+    const cerca = mayor.lessThan(0.4);
+    If(conRelieve.greaterThan(0.5).and(cerca.or(ruptura.lessThan(0.5))), () => {
+      const medio = mayor.mul(0.5);
+      const dxN = dx.mul(max(1.0, medio.div(max(lx, 1e-7))));
+      const dyN = dy.mul(max(1.0, medio.div(max(ly, 1e-7))));
+      np.assign(sampleCapasGrad(uCapasNormNode, uvS, capa, dxN, dyN));
+    });
+    If(ruptura.greaterThanEqual(0.5), () => {
+      const rup = rupturaCapa(uvS);
+      const uv2 = rup.get('uv2').toVar();
+      const peso = rup.get('peso').toVar();
+      const g = max(sqrt(lx.mul(ly)), mayor.mul(0.5)).mul(0.31).toVar();
+      If(abs(capa.sub(13.0)).lessThan(0.5), () => {
+        uv2.assign(GIRO_SUELO.mul(uvS).mul(0.83).add(vec2(0.37, 0.19)));
+        g.mulAssign(2.7);
+        peso.assign(smoothstep(0.35, 0.65, peso));
+      });
+      ch.assign(mix(ch, sampleCapasGrad(uCapasNode, uv2, capa, vec2(g, 0.0), vec2(0.0, g)), peso));
+      If(conRelieve.greaterThan(0.5), () => {
+        np.assign(mix(
+          np,
+          sampleCapasGrad(uCapasNormNode, uv2, capa, vec2(g, 0.0), vec2(0.0, g)),
+          cerca.select(peso, float(1.0))
+        ));
+      });
+    });
+    return MuestraTSL(vec4(aLinealTSL(ch.rgb), ch.a), np);
+  });
+
+  const rocaMojada = (uMojadaArr) => Fn(([p]) => {
+    const m = float(0.0).toVar();
+    Loop({ start: 0, end: MAX_MOJADAS, type: 'int', condition: '<' }, ({ i }) => {
+      const c = uMojadaArr.element(i);
+      const baja = c.w.sub(p.y);
+      const d = length(p.xz.sub(c.xy));
+      If(c.w.lessThan(-9e4).or(baja.lessThan(-1.5)).or(d.greaterThan(c.z.mul(2.2))), () => {
+        Continue();
+      });
+      const r = c.z.mul(float(0.75).add(clamp(baja.div(14.0), 0.0, 1.0).mul(0.30)))
+        .add(ruidoSuelo(vec2(p.x.add(p.z).mul(0.8), p.y.mul(0.07))).sub(0.5).mul(c.z.mul(0.75)));
+      m.assign(max(m, float(1.0).sub(smoothstep(r.mul(0.72), r.mul(1.12), d)).mul(smoothstep(-1.5, 1.0, baja))));
+    });
+    return m;
+  });
+
+  return { ruidoSuelo, pendienteRuido, fbmSuelo, muestraCapaH, muestraCapa, muestraCompleta, rocaMojada };
+}
+
+function cloudShadowTSL(u, p) {
+  const v = p.sub(u.cloudCentre);
+  const uvC = vec2(dot(v, u.cloudAxisU), dot(v, u.cloudAxisV));
+  const nearGrid = float(1.0).sub(smoothstep(0.428, 0.495, max(abs(uvC.x), abs(uvC.y))));
+  return u.cloudStrength.mul(nearGrid).mul(u.cloudShadeMap.sample(uvC.add(0.5)).level(0.65).r);
+}
+
+// opts: { calidad, montes, sombraArboles: vegetacion.sombras (js/vegetacion.js), compartidos, propios }
 let sinHuella = null;
 // Roca mojada alrededor de las cascadas: 0 seca … 1 empapada. Baja a chorretones, más ancha cuanto más abajo
 export const MAX_MOJADAS = 4;
-const GLSL_MOJADA = `
-      uniform vec4 uMojada[${MAX_MOJADAS}];
-      float rocaMojada(vec3 p) {
-        float m = 0.0;
-        for (int i = 0; i < ${MAX_MOJADAS}; i++) {
-          vec4 c = uMojada[i];
-          float baja = c.w - p.y, d = length(p.xz - c.xy);
-          if (c.w < -9e4 || baja < -1.5 || d > c.z * 2.2) continue;
-          float r = c.z * (0.75 + 0.30 * clamp(baja / 14.0, 0.0, 1.0)) + (ruidoSuelo(vec2((p.x + p.z) * 0.8, p.y * 0.07)) - 0.5) * c.z * 0.75;
-          m = max(m, (1.0 - smoothstep(r * 0.72, r * 1.12, d)) * smoothstep(-1.5, 1.0, baja));
-        }
-        return m;
-      }`;
+
+function comoTexNode(v, defecto) {
+  if (v && v.isTextureNode) return v;
+  return texture((v && v.value) || defecto);
+}
+function comoUniformNode(v, defecto) {
+  if (v && v.isNode) return v;
+  return uniform(v && v.value != null ? v.value : defecto);
+}
 
 export function materialTerreno(suelos, mezcla, esc, opts) {
   if (!sinHuella) { sinHuella = new THREE.DataTexture(new Uint8Array(1), 1, 1, THREE.RedFormat); sinHuella.needsUpdate = true; }
+  const comp = (opts && opts.compartidos) || null;
+  const propios = (opts && opts.propios) || new Set(['uMezcla', 'uTam', 'uRes']);
+  const usar = (k, crear) => (comp && !propios.has(k) && comp[k] ? comp[k] : crear());
+
   const arb = (opts && opts.sombraArboles) || { uArbHuella: { value: null }, uArb: { value: new THREE.Vector3() } };
-  if (!arb.uArbHuella.value) arb.uArbHuella.value = sinHuella;
+  if (arb.uArbHuella && !arb.uArbHuella.value) arb.uArbHuella.value = sinHuella;
   const baja = opts && opts.calidad === 'baja';
-  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, envMapIntensity: 1.55 });
+
+  const uArbHuella = usar('uArbHuella', () => comoTexNode(arb.uArbHuella, sinHuella));
+  const uArb = usar('uArb', () => {
+    const n = comoUniformNode(arb.uArb, new THREE.Vector3());
+    if (arb.uArb && !arb.uArb.isNode) {
+      n.onRenderUpdate(() => {
+        if (arb.uArbHuella && arb.uArbHuella.value) uArbHuella.value = arb.uArbHuella.value;
+        return arb.uArb.value;
+      });
+    }
+    return n;
+  });
+
   const u = {
-    uArbHuella: arb.uArbHuella, uArb: arb.uArb, // sombra de los árboles lejanos
-    uRuido: { value: texturaRuido() },
-    uCapas: { value: suelos.capas },
-    uCapasNorm: { value: suelos.normales },
-    uMezcla: { value: mezcla },
-    uTam: { value: esc.terreno.tam },
-    uRes: { value: esc.terreno.res },
-    uEscala: { value: ESCALA_TERRENO },
-    uTiempo: { value: 0 },
-    uSombraNubes: { value: 0 },
-    // Sombras de las nubes del cielo volumétrico (AllWeatherJS): la escena copia aquí cada fotograma el mapa de sombras
-    uNubesAW: { value: 0 },
-    cloudShadeMap: { value: null },
-    cloudCentre: { value: new THREE.Vector3() },
-    cloudAxisU: { value: new THREE.Vector3(1, 0, 0) },
-    cloudAxisV: { value: new THREE.Vector3(0, 0, 1) },
-    cloudStrength: { value: 0 },
-    uPbrActivo: { value: 1 },
-    uRuptura: { value: 1 },
-    // Matas pintadas a lo lejos: tantas como hierba automática tenga el mapa (se lee en marcha: el editor la cambia)
-    uMatas: { get value() { return Math.min(1, (esc.terreno.hierbaAuto || 0) * 1.3); } },
-    // Nivel del mar: por encima, una franja de arena mojada (js/orilla.js). Sin mar, o helado, queda muy abajo
-    uMojada: { value: Array.from({ length: MAX_MOJADAS }, () => new THREE.Vector4(0, 0, 0, -1e5)) }, // cascadas: x, z, radio mojado, altura del labio (Escena3D._mojarParedes)
-    uMar: { get value() { const a = esc.terreno.agua; return a && a.activa && !a.congelada ? a.nivel : -1e5; } },
-    uReboteActivo: { value: 1 },
-    uDirSol: { value: new THREE.Vector3(0.3, 0.8, 0.3) },
-    uRebote: { value: new THREE.Color('#6e5846') },
-    uNeblinaCalida: { value: 0.65 },
-    uColorBrumaCalida: { value: new THREE.Color('#b6c8d6') },
-    uBaseAltura: { value: 4.5 },
-    uHumidoLadera: { value: (esc && esc.terreno && (esc.terreno.bioma === 'desierto' || esc.terreno.bioma === 'volcanico')) ? 0.12 : 1.0 },
-    uNumCuevas: { value: 0 },
-    uCuevaPos: { value: Array.from({ length: 8 }, () => new THREE.Vector4(0, 0, 0, 0)) },
-    uCuevaDim: { value: Array.from({ length: 8 }, () => new THREE.Vector4(1, 1, 1, 0)) },
-    uNumCuevaCams: { value: 0 },
-    uCuevaCamPos: { value: Array.from({ length: 24 }, () => new THREE.Vector4(0, 0, 0, 1)) },
-    uCuevaCamH: { value: Array.from({ length: 6 }, () => new THREE.Vector4(0, 0, 0, 0)) }
+    uArbHuella,
+    uArb,
+    uRuido: usar('uRuido', () => texture(texturaRuido())),
+    uCapas: usar('uCapas', () => texture(suelos.capas)),
+    uCapasNorm: usar('uCapasNorm', () => texture(suelos.normales)),
+    uMezcla: texture(mezcla),
+    uTam: uniform(esc.terreno.tam),
+    uRes: uniform(esc.terreno.res),
+    uEscala: usar('uEscala', () => uniform(ESCALA_TERRENO)),
+    uTiempo: usar('uTiempo', () => uniform(0)),
+    uSombraNubes: usar('uSombraNubes', () => uniform(0)),
+    uNubesAW: usar('uNubesAW', () => uniform(0)),
+    cloudShadeMap: usar('cloudShadeMap', () => texture(sinHuella)),
+    cloudCentre: usar('cloudCentre', () => uniform(new THREE.Vector3())),
+    cloudAxisU: usar('cloudAxisU', () => uniform(new THREE.Vector3(1, 0, 0))),
+    cloudAxisV: usar('cloudAxisV', () => uniform(new THREE.Vector3(0, 0, 1))),
+    cloudStrength: usar('cloudStrength', () => uniform(0)),
+    uPbrActivo: usar('uPbrActivo', () => uniform(1)),
+    uRuptura: usar('uRuptura', () => uniform(1)),
+    uMatas: usar('uMatas', () => uniform(0).onFrameUpdate(() => Math.min(1, (esc.terreno.hierbaAuto || 0) * 1.3))),
+    uMojada: usar('uMojada', () => uniformArrayCompat(Array.from({ length: MAX_MOJADAS }, () => new THREE.Vector4(0, 0, 0, -1e5)))),
+    uMar: usar('uMar', () => uniform(-1e5).onFrameUpdate(() => {
+      const a = esc.terreno.agua;
+      return a && a.activa && !a.congelada ? a.nivel : -1e5;
+    })),
+    uReboteActivo: usar('uReboteActivo', () => uniform(1)),
+    uDirSol: usar('uDirSol', () => uniform(new THREE.Vector3(0.3, 0.8, 0.3))),
+    uRebote: usar('uRebote', () => uniform(new THREE.Color('#6e5846'))),
+    uNeblinaCalida: usar('uNeblinaCalida', () => uniform(0.65)),
+    uColorBrumaCalida: usar('uColorBrumaCalida', () => uniform(new THREE.Color('#b6c8d6'))),
+    uBaseAltura: usar('uBaseAltura', () => uniform(4.5)),
+    uHumidoLadera: usar('uHumidoLadera', () => uniform((esc && esc.terreno && (esc.terreno.bioma === 'desierto' || esc.terreno.bioma === 'volcanico')) ? 0.12 : 1.0)),
+    uNumCuevas: usar('uNumCuevas', () => uniform(0)),
+    uCuevaPos: usar('uCuevaPos', () => uniformArrayCompat(Array.from({ length: 8 }, () => new THREE.Vector4(0, 0, 0, 0)))),
+    uCuevaDim: usar('uCuevaDim', () => uniformArrayCompat(Array.from({ length: 8 }, () => new THREE.Vector4(1, 1, 1, 0)))),
+    uNumCuevaCams: usar('uNumCuevaCams', () => uniform(0)),
+    uCuevaCamPos: usar('uCuevaCamPos', () => uniformArrayCompat(Array.from({ length: 24 }, () => new THREE.Vector4(0, 0, 0, 1)))),
+    uCuevaCamH: usar('uCuevaCamH', () => uniformArrayCompat(Array.from({ length: 6 }, () => new THREE.Vector4(0, 0, 0, 0))))
   };
+
+  const m = new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: 0.95, envMapIntensity: 1.55 });
   m.userData.u = u;
-  m.onBeforeCompile = sh => {
-    Object.assign(sh.uniforms, u);
-    // sh.defines es el objeto del propio material: si se modifica, Three.js lo toma por otro y compila el programa dos veces
-    if (opts && opts.montes) sh.defines = Object.assign({}, sh.defines, { BORDE_MONTES: 1 });
-    if (!baja) sh.defines = Object.assign({}, sh.defines, { DETALLE_ROCA: 1 });
-    else sh.defines = Object.assign({}, sh.defines, { TERRENO_BAJA: 1 });
-    sh.vertexShader = 'varying vec3 vPosMundo;\nvarying vec3 vNormMundo;\n' + sh.vertexShader.replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\n vPosMundo = (modelMatrix * vec4(transformed, 1.0)).xyz;\n vNormMundo = normalize(mat3(modelMatrix) * objectNormal);');
-    sh.fragmentShader = `varying vec3 vPosMundo; varying vec3 vNormMundo;
-      uniform highp sampler2DArray uMezcla;
-      uniform float uTam, uRes, uEscala, uTiempo, uSombraNubes, uPbrActivo, uRuptura, uReboteActivo;
-      uniform float uNubesAW, uMatas, uMar;
-      float tMojado;
-      uniform sampler2D uArbHuella;
-      uniform vec3 uArb;
-      ${GLSL_SOMBRA_NUBES_AW}
-      uniform float uNeblinaCalida, uBaseAltura, uHumidoLadera;
-      uniform highp float uNumCuevas;
-      uniform highp vec4 uCuevaPos[8];
-      uniform highp vec4 uCuevaDim[8];
-      uniform highp float uNumCuevaCams;
-      uniform highp vec4 uCuevaCamPos[24];
-      uniform highp vec4 uCuevaCamH[6];
-      uniform vec3 uDirSol, uRebote, uColorBrumaCalida;
-      vec3 tNormPert;
-      vec3 tNormTri;
-      float tRoughPbr;
-      ${GLSL_CAPA}
-      ${GLSL_MOJADA}
-    ` + sh.fragmentShader
-      .replace('#include <map_fragment>', `
-      if (uNumCuevas > 0.5) {
-        for (int ci = 0; ci < 8; ci++) {
-          if (float(ci) >= uNumCuevas) break;
-          highp vec4 cp = uCuevaPos[ci];
-          highp vec4 cd = uCuevaDim[ci];
-          highp vec2 dC = vPosMundo.xz - cp.xz;
-          if (dot(dC, dC) > (cd.x * cd.x + cd.z * cd.z) * 1.1 + 40.0) continue;
-          highp float cs = cos(cp.w), sn = sin(cp.w);
-          highp float lx = dC.x * cs - dC.y * sn;
-          highp float lz = dC.x * sn + dC.y * cs;
-          highp float zMin = cd.w > 0.5 ? (-cd.z - 0.85) : (-cd.z + 0.35);
-          if (lz <= 1.65 && lz >= zMin && abs(lx) < cd.x * 1.04) {
-            highp float uC = lx / max(0.5, cd.x * 1.04);
-            highp float yTecho = cd.w > 1.5
-              ? (cp.y + cd.y * (0.64 + 0.42 * pow(max(0.0, 1.0 - abs(uC)), 0.72)))
-              : (cp.y + cd.y * 1.06 * pow(max(0.0, 1.0 - uC * uC), 0.50));
-            // delante de la boca solo se quita lo que sobresale: el suelo tiene que llegar hasta el de la cueva
-            if (vPosMundo.y >= cp.y - (lz > 0.0 ? -0.14 : 0.85) && vPosMundo.y <= yTecho) discard;
-          }
-        }
+  m.userData.tslTipo = 'terreno';
+
+  const hS = crearHelpersSuelo(u.uCapas, u.uCapasNorm, u.uRuido);
+  const rocaMojada = hS.rocaMojada(u.uMojada);
+  const vPosMundo = varying(positionWorld, 'vPosTerreno');
+  const vNormMundo = varying(normalWorldGeometry, 'vNormTerreno');
+
+  const resT = Fn(() => {
+    // Recorte de bocas y cámaras de cuevas en la ladera
+    If(u.uNumCuevas.greaterThan(0.5), () => {
+      Loop({ start: 0, end: 8, type: 'int', condition: '<' }, ({ i }) => {
+        If(float(i).greaterThanEqual(u.uNumCuevas), () => { Break(); });
+        const cp = u.uCuevaPos.element(i);
+        const cd = u.uCuevaDim.element(i);
+        const dC = vPosMundo.xz.sub(cp.xz);
+        If(dot(dC, dC).greaterThan(cd.x.mul(cd.x).add(cd.z.mul(cd.z)).mul(1.1).add(40.0)), () => { Continue(); });
+        const cs = cos(cp.w);
+        const sn = sin(cp.w);
+        const lx = dC.x.mul(cs).sub(dC.y.mul(sn));
+        const lz = dC.x.mul(sn).add(dC.y.mul(cs));
+        const zMin = cd.w.greaterThan(0.5).select(cd.z.negate().sub(0.85), cd.z.negate().add(0.35));
+        If(lz.lessThanEqual(1.65).and(lz.greaterThanEqual(zMin)).and(abs(lx).lessThan(cd.x.mul(1.04))), () => {
+          const uC = lx.div(max(0.5, cd.x.mul(1.04)));
+          const yTecho = cd.w.greaterThan(1.5).select(
+            cp.y.add(cd.y.mul(float(0.64).add(pow(max(0.0, float(1.0).sub(abs(uC))), 0.72).mul(0.42)))),
+            cp.y.add(cd.y.mul(1.06).mul(pow(max(0.0, float(1.0).sub(uC.mul(uC))), 0.50)))
+          );
+          const yBase = cp.y.sub(lz.greaterThan(0.0).select(float(-0.14), float(0.85)));
+          If(vPosMundo.y.greaterThanEqual(yBase).and(vPosMundo.y.lessThanEqual(yTecho)), () => { Discard(); });
+        });
+      });
+    });
+
+    If(u.uNumCuevaCams.greaterThan(0.5), () => {
+      Loop({ start: 0, end: 24, type: 'int', condition: '<' }, ({ i }) => {
+        If(float(i).greaterThanEqual(u.uNumCuevaCams), () => { Break(); });
+        const cc = u.uCuevaCamPos.element(i);
+        const dd = length(vPosMundo.xz.sub(cc.xz));
+        If(dd.lessThan(cc.w.mul(1.04)), () => {
+          const uR = dd.div(max(0.5, cc.w.mul(1.04)));
+          const pIdx = i.div(4);
+          const sub = i.sub(pIdx.mul(4));
+          const hPack = u.uCuevaCamH.element(pIdx);
+          const rawH = sub.equal(0).select(hPack.x, sub.equal(1).select(hPack.y, sub.equal(2).select(hPack.z, hPack.w)));
+          const hCam = abs(rawH);
+          const yT = rawH.lessThan(0.0).select(
+            cc.y.add(hCam.mul(float(0.66).add(pow(max(0.0, float(1.0).sub(uR)), 0.72).mul(0.40)))),
+            cc.y.add(hCam.mul(1.05).mul(pow(max(0.0, float(1.0).sub(uR.mul(uR))), 0.48)))
+          );
+          If(vPosMundo.y.greaterThanEqual(cc.y.sub(0.85)).and(vPosMundo.y.lessThanEqual(yT)), () => { Discard(); });
+        });
+      });
+    });
+
+    // Proyección triplanar completa con normal geométrica real en saltos bruscos
+    const nW = normalize(vNormMundo);
+    const nGeoRaw = cross(dFdx(vPosMundo), dFdy(vPosMundo));
+    const nGeoLen = length(nGeoRaw);
+    const nGeo = nGeoLen.greaterThan(1e-6).select(nGeoRaw.div(max(nGeoLen, 1e-6)), nW);
+    const divNorm = clamp(float(1.0).sub(abs(dot(nW, nGeo))), 0.0, 1.0);
+    const usarGeo = max(smoothstep(0.06, 0.22, divNorm), float(1.0).sub(smoothstep(0.24, 0.50, abs(nGeo.y))));
+    const nTri = normalize(mix(nW, nGeo, usarGeo));
+    const triRaw = pow(abs(nTri), vec3(6.0));
+    const tri = triRaw.div(max(1e-4, triRaw.x.add(triRaw.y).add(triRaw.z))).toVar();
+    if (baja) {
+      If(tri.y.greaterThan(0.72), () => { tri.assign(vec3(0.0, 1.0, 0.0)); })
+        .ElseIf(tri.x.greaterThan(0.72), () => { tri.assign(vec3(1.0, 0.0, 0.0)); })
+        .ElseIf(tri.z.greaterThan(0.72), () => { tri.assign(vec3(0.0, 0.0, 1.0)); });
+    }
+    const pared = smoothstep(0.35, 0.68, float(1.0).sub(abs(nTri.y)));
+
+    const q = vPosMundo.xz;
+    const qTri = vPosMundo.xz.mul(tri.y).add(vPosMundo.zy.mul(tri.x)).add(vPosMundo.xy.mul(tri.z));
+    const ruidoUv = vec2(hS.ruidoSuelo(q.mul(0.21)), hS.ruidoSuelo(q.mul(0.21).add(17.3))).sub(0.5)
+      .mul(u.uRuptura).mul(float(1.0).sub(pared.mul(0.85)));
+    const su = q.add(u.uTam.mul(0.5)).div(u.uTam)
+      .mul(u.uRes.sub(1.0).div(u.uRes))
+      .add(float(0.5).div(u.uRes))
+      .add(ruidoUv.mul(1.4).div(u.uRes));
+
+    const w0 = u.uMezcla.sample(su).depth(int(0));
+    const w1 = u.uMezcla.sample(su).depth(int(1));
+    const w2 = u.uMezcla.sample(su).depth(int(2));
+    const w3 = u.uMezcla.sample(su).depth(int(3));
+    const w4 = u.uMezcla.sample(su).depth(int(4));
+    const w5 = u.uMezcla.sample(su).depth(int(5));
+
+    const pesos = array([
+      w0.r, w0.g, w0.b, w0.a,
+      w1.r, w1.g, w1.b, w1.a,
+      w2.r, w2.g, w2.b, w2.a,
+      w3.r, w3.g, w3.b, w3.a,
+      w4.r, w4.g, w4.b, w4.a,
+      w5.r, w5.g, w5.b, w5.a
+    ]).toVar();
+
+    // Ruptura orgánica entre césped y tierra/grava/roca/arena
+    const wTG = pesos.element(2).add(pesos.element(8)).add(pesos.element(3)).add(pesos.element(4))
+      .add(pesos.element(16)).add(pesos.element(17)).add(pesos.element(18)).add(pesos.element(19))
+      .add(pesos.element(20)).add(pesos.element(21)).add(pesos.element(23));
+    const wPast = pesos.element(0).add(pesos.element(1)).add(pesos.element(9));
+    If(wTG.greaterThan(0.01).and(wPast.greaterThan(0.01)).and(u.uRuptura.greaterThan(0.5)), () => {
+      const nTrans = hS.fbmSuelo(qTri.mul(0.85).add(vec2(3.7, -5.2))).mul(0.65)
+        .add(hS.ruidoSuelo(qTri.mul(2.35).sub(vec2(8.1, 4.3))).mul(0.35));
+      const sesgo = nTrans.sub(0.5).mul(0.56);
+      const fT = clamp(wTG.add(sesgo.mul(min(wTG, wPast)).mul(3.4)), 0.0, wTG.add(wPast));
+      const fP = max(0.0, wTG.add(wPast).sub(fT));
+      const escT = wTG.greaterThan(1e-4).select(fT.div(max(wTG, 1e-4)), float(1.0));
+      const escP = wPast.greaterThan(1e-4).select(fP.div(max(wPast, 1e-4)), float(1.0));
+      for (const idx of [2, 8, 3, 4, 16, 17, 18, 19, 20, 21, 23]) pesos.element(idx).mulAssign(escT);
+      for (const idx of [0, 1, 9]) pesos.element(idx).mulAssign(escP);
+    });
+
+    const uvY = q.div(u.uEscala);
+    const escPared = u.uEscala.mul(1.15);
+    const uvX = vPosMundo.zy.div(escPared);
+    const uvZ = vPosMundo.xy.div(escPared);
+    const dxY = dFdx(uvY), dyY = dFdy(uvY);
+    const dxX = dFdx(uvX), dyX = dFdy(uvX);
+    const dxZ = dFdx(uvZ), dyZ = dFdy(uvZ);
+
+    const accCol = vec3(0.0).toVar();
+    const accNorm = vec3(0.0).toVar();
+    const accRough = float(0.0).toVar();
+    const accAO = float(0.0).toVar();
+    const totW = float(0.0).toVar();
+    const maxScore = float(-1.0).toVar();
+    const cMuestras = array([vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)]).toVar();
+    const nMuestras = array([vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)]).toVar();
+    const wMuestras = array([float(0.0), float(0.0), float(0.0), float(0.0)]).toVar();
+    const nActivas = int(0).toVar();
+
+    const TRI_MIN = baja ? 0.08 : 0.02;
+    const W_MIN = baja ? 0.04 : 0.015;
+    const conRelieve = baja ? float(0.0) : u.uPbrActivo.greaterThan(0.5).select(float(1.0), float(0.0));
+    const profundidad = mix(0.65, 0.16, u.uPbrActivo);
+    const wMax = float(0.0).toVar();
+    Loop({ start: 0, end: 24, type: 'int', condition: '<' }, ({ i }) => {
+      wMax.assign(max(wMax, pesos.element(i)));
+    });
+    const wMin = max(W_MIN, wMax.sub(profundidad).sub(u.uPbrActivo.greaterThan(0.5).select(float(0.42), float(0.0))));
+
+    Loop({ start: 0, end: 24, type: 'int', condition: '<' }, ({ i }) => {
+      const w = pesos.element(i);
+      If(w.lessThanEqual(wMin), () => { Continue(); });
+      const ch = vec4(0.0).toVar();
+      const np = vec4(0.0).toVar();
+      const nPertL = vec3(0.0).toVar();
+      const capaF = float(i);
+
+      If(tri.y.greaterThan(TRI_MIN), () => {
+        const res = hS.muestraCompleta(capaF, uvY, dxY, dyY, u.uRuptura, conRelieve);
+        const chE = res.get('ch'), npE = res.get('np');
+        ch.addAssign(chE.mul(tri.y));
+        np.addAssign(npE.mul(tri.y));
+        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.y), vec2(0.0));
+        nPertL.addAssign(vec3(g.x, 0.0, g.y));
+      });
+      If(tri.x.greaterThan(TRI_MIN), () => {
+        const res = hS.muestraCompleta(capaF, uvX, dxX, dyX, u.uRuptura, conRelieve);
+        const chE = res.get('ch'), npE = res.get('np');
+        ch.addAssign(chE.mul(tri.x));
+        np.addAssign(npE.mul(tri.x));
+        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.x), vec2(0.0));
+        nPertL.addAssign(vec3(0.0, g.y, g.x));
+      });
+      If(tri.z.greaterThan(TRI_MIN), () => {
+        const res = hS.muestraCompleta(capaF, uvZ, dxZ, dyZ, u.uRuptura, conRelieve);
+        const chE = res.get('ch'), npE = res.get('np');
+        ch.addAssign(chE.mul(tri.z));
+        np.addAssign(npE.mul(tri.z));
+        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.z), vec2(0.0));
+        nPertL.addAssign(vec3(g.x, g.y, 0.0));
+      });
+      if (!baja) {
+        If(conRelieve.lessThan(0.5), () => { np.assign(vec4(0.5, 0.5, 0.94, 1.0)); });
+      } else {
+        np.assign(vec4(0.5, 0.5, 0.90, 1.0));
       }
-      if (uNumCuevaCams > 0.5) {
-        for (int ci = 0; ci < 24; ci++) {
-          if (float(ci) >= uNumCuevaCams) break;
-          highp vec4 cc = uCuevaCamPos[ci];
-          highp float dd = length(vPosMundo.xz - cc.xz);
-          if (dd < cc.w * 1.04) {
-            highp float uR = dd / max(0.5, cc.w * 1.04);
-            int pIdx = ci / 4;
-            int sub = ci - pIdx * 4;
-            highp vec4 hPack = uCuevaCamH[pIdx];
-            highp float rawH = sub == 0 ? hPack.x : (sub == 1 ? hPack.y : (sub == 2 ? hPack.z : hPack.w));
-            highp float hCam = abs(rawH);
-            highp float yT = rawH < 0.0
-              ? (cc.y + hCam * (0.66 + 0.40 * pow(max(0.0, 1.0 - uR), 0.72)))
-              : (cc.y + hCam * 1.05 * pow(max(0.0, 1.0 - uR * uR), 0.48));
-            if (vPosMundo.y >= cc.y - 0.85 && vPosMundo.y <= yT) discard;
+
+      const score = w.add(u.uPbrActivo.greaterThan(0.5).select(ch.a.mul(0.42), float(0.0)));
+      maxScore.assign(max(maxScore, score));
+      If(nActivas.lessThan(4), () => {
+        cMuestras.element(nActivas).assign(vec4(ch.rgb, score));
+        nMuestras.element(nActivas).assign(vec4(nPertL.x, nPertL.y, nPertL.z, np.b));
+        wMuestras.element(nActivas).assign(np.a);
+        nActivas.addAssign(1);
+      }).Else(() => {
+        const w2 = w.mul(w);
+        accCol.addAssign(ch.rgb.mul(w2));
+        accNorm.addAssign(nPertL.mul(w2));
+        accRough.addAssign(np.b.mul(w2));
+        accAO.addAssign(np.a.mul(w2));
+        totW.addAssign(w2);
+      });
+    });
+
+    Loop({ start: 0, end: 4, type: 'int', condition: '<' }, ({ i }) => {
+      If(i.greaterThanEqual(nActivas), () => { Break(); });
+      const hw0 = max(cMuestras.element(i).a.sub(maxScore.sub(profundidad)), 0.0001);
+      const hw = hw0.mul(hw0);
+      accCol.addAssign(cMuestras.element(i).rgb.mul(hw));
+      accNorm.addAssign(nMuestras.element(i).xyz.mul(hw));
+      accRough.addAssign(nMuestras.element(i).w.mul(hw));
+      accAO.addAssign(wMuestras.element(i).mul(hw));
+      totW.addAssign(hw);
+    });
+
+    const texBase = totW.greaterThan(0.0).select(accCol.div(max(totW, 1e-6)), vec3(0.5)).toVar();
+    const tNormPert = totW.greaterThan(0.0).select(accNorm.div(max(totW, 1e-6)), vec3(0.0));
+    const tRoughPbr = totW.greaterThan(0.0).select(clamp(accRough.div(max(totW, 1e-6)), 0.25, 0.98), float(0.94)).toVar();
+    const aoTex = totW.greaterThan(0.0).select(clamp(accAO.div(max(totW, 1e-6)), 0.60, 1.0), float(1.0));
+
+    // Aclarado del césped para casar con las matas de js/pradera-atlas.js
+    const wHierba = clamp(pesos.element(0).add(pesos.element(9).mul(0.65)), 0.0, 1.0);
+    If(wHierba.greaterThan(0.01).and(u.uPbrActivo.greaterThan(0.5)), () => {
+      const oliva = mix(texBase, vec3(0.058, 0.070, 0.028), 0.30).mul(vec3(1.98, 2.14, 1.38));
+      texBase.assign(mix(texBase, oliva, wHierba));
+    });
+
+    // Laderas rocosas pizarra + musgo en repisas
+    const wRocaPared = clamp(
+      pesos.element(3).add(pesos.element(16)).add(pesos.element(17)).add(pesos.element(18))
+        .add(pesos.element(19)).add(pesos.element(20)).add(pesos.element(21)).add(pesos.element(22)),
+      0.0, 1.0
+    );
+    const wRocaOGrava = clamp(wRocaPared.add(pesos.element(8).mul(0.45)), 0.0, 1.0);
+    const ladera = smoothstep(0.14, 0.48, float(1.0).sub(abs(nTri.y)));
+    const noArido = clamp(float(1.0).sub(pesos.element(4)).sub(pesos.element(5)).sub(pesos.element(11)).sub(pesos.element(22)), 0.0, 1.0);
+
+    If(u.uPbrActivo.greaterThan(0.5).and(wRocaOGrava.greaterThan(0.04).or(ladera.greaterThan(0.05).and(pesos.element(2).greaterThan(0.08)))), () => {
+      const varMin1 = hS.fbmSuelo(qTri.mul(0.042).add(vec2(vPosMundo.y.mul(0.028), 3.7)));
+      const varMin2 = hS.ruidoSuelo(qTri.mul(0.145).sub(vec2(vPosMundo.y.mul(0.06), -5.2)));
+      const lumR = dot(texBase, vec3(0.2126, 0.7152, 0.0722));
+      const pizarraFria = mix(texBase, vec3(lumR), 0.56).mul(mix(vec3(0.76, 0.82, 0.90), vec3(0.95, 0.96, 0.97), varMin1));
+      const pizarraVeta = mix(pizarraFria, pizarraFria.mul(vec3(1.06, 1.02, 0.96)), smoothstep(0.55, 0.88, varMin2).mul(0.55));
+      const fPizarra = clamp(
+        wRocaOGrava.mul(float(0.58).add(ladera.mul(0.36))).add(pesos.element(2).mul(ladera).mul(0.52))
+          .mul(u.uHumidoLadera).mul(noArido),
+        0.0, 0.90
+      );
+      texBase.assign(mix(texBase, pizarraVeta, fPizarra));
+      tRoughPbr.assign(mix(tRoughPbr, clamp(tRoughPbr.mul(0.88), 0.64, 0.92), fPizarra.mul(0.45)));
+
+      const nMusgo1 = hS.fbmSuelo(qTri.mul(0.11).add(vec2(8.3, -4.7)));
+      const nMusgo2 = hS.ruidoSuelo(qTri.mul(0.34).sub(vec2(3.1, 11.4)));
+      const parcheMusgo = smoothstep(0.32, 0.74, nMusgo1.mul(0.68).add(nMusgo2.mul(0.32)));
+      const caraArriba = smoothstep(0.46, 0.86, nTri.y.add(nMusgo1.sub(0.5).mul(0.24)));
+      const bandaLadera = smoothstep(0.08, 0.24, float(1.0).sub(abs(nTri.y)))
+        .mul(float(1.0).sub(smoothstep(0.62, 0.86, float(1.0).sub(abs(nTri.y)))));
+      const pesoMusgo = clamp(
+        caraArriba.mul(float(0.42).add(bandaLadera.mul(0.58))).mul(parcheMusgo)
+          .mul(clamp(wRocaOGrava.add(pesos.element(2).mul(0.65)), 0.0, 1.0))
+          .mul(u.uHumidoLadera).mul(noArido),
+        0.0, 0.78
+      );
+      If(pesoMusgo.greaterThan(0.015), () => {
+        const texMusgo = hS.muestraCapa(float(9.0), uvY.mul(1.15), dxY, dyY, u.uRuptura);
+        const lumM = dot(texMusgo, vec3(0.2126, 0.7152, 0.0722));
+        const musgoOsc = mix(texMusgo, vec3(lumM), 0.18).mul(mix(vec3(0.66, 0.80, 0.60), vec3(0.84, 0.92, 0.68), nMusgo2));
+        texBase.assign(mix(texBase, musgoOsc, pesoMusgo));
+        tRoughPbr.assign(mix(tRoughPbr, 0.91, pesoMusgo.mul(0.65)));
+      });
+    });
+
+    // Roca con nieve (capa 22)
+    If(pesos.element(22).greaterThan(0.01).and(u.uPbrActivo.greaterThan(0.5)), () => {
+      const nNieveT = hS.ruidoSuelo(qTri.mul(0.35).add(1.9)).sub(0.5).mul(0.22);
+      const repisaNieve = smoothstep(0.44, 0.82, nTri.y.add(nNieveT)).mul(clamp(pesos.element(22), 0.0, 1.0));
+      texBase.assign(mix(texBase, vec3(0.90, 0.94, 0.98), repisaNieve.mul(0.65)));
+      tRoughPbr.assign(mix(tRoughPbr, 0.68, repisaNieve.mul(0.45)));
+    });
+
+    const col = mix(vec3(0.52), texBase, float(0.28).add(u.uPbrActivo.mul(0.72))).toVar();
+
+    // Estratos rocosos, grietas macro y AO micro
+    If(u.uPbrActivo.greaterThan(0.5), () => {
+      const pesoMacro = max(pared, ladera.mul(0.82)).mul(float(0.45).add(wRocaOGrava.mul(0.55)));
+      If(pesoMacro.greaterThan(0.002), () => {
+        const estrato = float(0.84)
+          .add(smoothstep(-0.38, 0.38, sin(vPosMundo.y.mul(0.58).add(hS.ruidoSuelo(qTri.mul(0.032)).mul(5.2)))).mul(0.24))
+          .add(sin(vPosMundo.y.mul(2.15)).mul(0.07));
+        const pMacro = abs(nTri.x).greaterThan(abs(nTri.z)).select(vPosMundo.zy, vPosMundo.xy);
+        const macroOnd = hS.fbmSuelo(pMacro.mul(0.034).add(vec2(vPosMundo.x.sub(vPosMundo.z).mul(0.016), 2.4)));
+        const grietaMacro = hS.fbmSuelo(vec2(pMacro.x.mul(0.105).add(macroOnd.mul(1.55)), pMacro.y.mul(0.062).sub(macroOnd)).add(vec2(7.3, -4.1)));
+        const fractura = hS.ruidoSuelo(pMacro.mul(0.26).add(vec2(macroOnd.mul(2.1), grietaMacro.mul(-1.8))));
+        const cavidadMacro = mix(0.64, 1.20, smoothstep(0.18, 0.82, macroOnd))
+          .mul(mix(0.68, 1.08, smoothstep(0.12, 0.54, grietaMacro)))
+          .mul(mix(0.84, 1.12, smoothstep(0.22, 0.78, fractura)));
+        col.mulAssign(mix(1.0, estrato.mul(cavidadMacro), pesoMacro));
+      });
+      const aoMicro = float(0.86).add(hS.ruidoSuelo(qTri.mul(0.65).add(4.2)).mul(0.18)).mul(mix(1.0, aoTex, 0.74));
+      col.mulAssign(aoMicro);
+    });
+
+    // Variación cromática a gran escala
+    If(u.uRuptura.greaterThan(0.5), () => {
+      const mg = hS.ruidoSuelo(qTri.mul(0.009).add(11.0)).mul(0.6).add(hS.ruidoSuelo(qTri.mul(0.018).sub(4.0)).mul(0.4));
+      const tFrioVar = mix(vec3(0.92, 0.93, 0.95), vec3(0.88, 0.92, 0.97), u.uHumidoLadera.mul(ladera).mul(0.65));
+      const tCalVar = mix(vec3(1.08, 1.03, 0.94), vec3(1.04, 1.03, 0.98), u.uHumidoLadera.mul(ladera).mul(0.65));
+      col.mulAssign(mix(tFrioVar, tCalVar, mg));
+    });
+
+    // Praderas lejanas y matas dibujadas en el suelo
+    const pP = vPosMundo.xz;
+    const dxP = dFdx(pP), dyP = dFdy(pP);
+    const huellaP = max(length(dxP), length(dyP));
+    const distP = max(0.01, length(cameraPosition.sub(vPosMundo)));
+    const wPrado = clamp(pesos.element(0).add(pesos.element(1)).add(pesos.element(9)), 0.0, 1.0);
+    col.mulAssign(mix(vec3(1.0), vec3(1.42, 1.30, 1.06), pesos.element(0).mul(float(1.0).sub(smoothstep(20.0, 90.0, distP)))));
+    If(wPrado.greaterThan(0.02), () => {
+      const lejosP = smoothstep(18.0, 110.0, distP);
+      const pW = pP.add(vec2(hS.ruidoSuelo(pP.mul(0.021).add(3.7)), hS.ruidoSuelo(pP.mul(0.021).sub(8.3))).sub(0.5).mul(26.0));
+      const nA = hS.fbmSuelo(pW.mul(0.027).add(1.9));
+      const nB = hS.fbmSuelo(pW.mul(0.061).sub(4.4))
+        .add(hS.ruidoSuelo(pP.mul(0.31).add(5.3)).sub(0.5).mul(0.30))
+        .add(hS.ruidoSuelo(pP.mul(0.83).sub(2.1)).sub(0.5).mul(0.16));
+      const seca = smoothstep(0.50, 0.74, nA.mul(0.62).add(nB.mul(0.38)).add(float(1.0).sub(abs(nTri.y)).mul(0.9)));
+      const frondosa = smoothstep(0.52, 0.76, nB.mul(0.65).add(float(1.0).sub(nA).mul(0.35)));
+      const tonoP = mix(vec3(1.0), vec3(1.62, 1.26, 0.98), seca.mul(0.8)).toVar();
+      tonoP.assign(mix(tonoP, vec3(0.62, 0.74, 0.66), frondosa.mul(0.75)));
+      if (!baja) {
+        const solP = normalize(u.uDirSol.xz.add(vec2(0.0001)));
+        const fA = float(1.0).sub(smoothstep(0.35, 1.0, huellaP.mul(0.42)));
+        const fB = float(1.0).sub(smoothstep(0.35, 1.0, huellaP.mul(0.13)));
+        const rA = hS.ruidoSuelo(pP.mul(0.42));
+        const rB = hS.ruidoSuelo(pP.mul(0.13).add(7.7));
+        const luzP = rA.sub(hS.ruidoSuelo(pP.mul(0.42).add(solP.mul(0.35)))).mul(fA)
+          .add(rB.sub(hS.ruidoSuelo(pP.mul(0.13).add(7.7).add(solP.mul(0.35)))).mul(fB));
+        const mataP = smoothstep(0.56, 0.80, rA.mul(0.6).add(rB.mul(0.4))).mul(fA);
+        tonoP.mulAssign(float(1.0).add(luzP.mul(0.6)).mul(float(1.0).sub(mataP.mul(0.30))));
+
+        const haciaP = vPosMundo.sub(cameraPosition).div(distP);
+        const cenitP = abs(dot(haciaP, nTri));
+        const matasP = u.uMatas.mul(smoothstep(70.0, 135.0, distP)).mul(float(1.0).sub(smoothstep(0.30, 0.52, cenitP)));
+        If(matasP.greaterThan(0.01), () => {
+          const fondoP = normalize(haciaP.xz.add(vec2(0.0001)));
+          const ladoP = vec2(fondoP.y.negate(), fondoP.x);
+          const rasP = max(cenitP, 0.22);
+          const finoP = float(1.0).sub(smoothstep(0.35, 1.1, sqrt(length(dxP).mul(length(dyP)))));
+          const luzMata = float(0.0).toVar();
+          const hayMata = float(0.0).toVar();
+          for (let k = 0; k < 2; k++) {
+            const tamC = k === 0 ? 2.1 : 3.4;
+            const cP = pP.div(tamC).add(vec2(k * 17.3, k * 9.1));
+            const iP = floor(cP);
+            const aP = fract(sin(vec3(
+              dot(iP, vec2(127.1, 311.7)),
+              dot(iP, vec2(269.5, 183.3)),
+              dot(iP, vec2(419.2, 371.9))
+            )).mul(43758.5453));
+            const dP = fract(cP).sub(0.22).sub(aP.xy.mul(0.56)).mul(tamC);
+            const altoM = float(0.34).add(aP.z.mul(0.42)).mul(k === 0 ? 1.0 : 1.5);
+            const uM = dot(dP, fondoP).mul(rasP).div(altoM);
+            const anchoM = altoM.mul(0.75).mul(float(1.0).sub(uM.mul(0.45)));
+            const mK = smoothstep(-0.12, 0.04, uM)
+              .mul(float(1.0).sub(smoothstep(0.75, 1.05, uM)))
+              .mul(float(1.0).sub(smoothstep(anchoM.mul(0.55), anchoM, abs(dot(dP, ladoP)))))
+              .mul(aP.x.mul(0.6).add(aP.z.mul(0.4)).lessThanEqual(float(0.22).add(nB.mul(0.62))).select(float(1.0), float(0.0)));
+            luzMata.assign(mix(luzMata, uM, mK));
+            hayMata.assign(max(hayMata, mK));
           }
-        }
+          tonoP.mulAssign(mix(
+            vec3(1.0),
+            mix(vec3(0.58, 0.60, 0.60), vec3(2.15, 2.25, 1.55), smoothstep(0.05, 0.7, luzMata)),
+            hayMata.mul(matasP).mul(finoP).mul(0.9)
+          ));
+        });
       }
-      tNormPert = vec3(0.0);
-      tRoughPbr = 0.94;
-      {
-        // Proyección Triplanar completa (ejes X, Y, Z) basada en la normal geométrica real del triángulo
-        // cuando la cara es casi vertical o junto a saltos bruscos de altura (p. ej. fosos de 20 m en una celda),
-        // eliminando cualquier estiramiento vertical en hielo HD, nieve, tierra y roca.
-        vec3 nW = normalize(vNormMundo);
-        vec3 nGeoRaw = cross(dFdx(vPosMundo), dFdy(vPosMundo));
-        float nGeoLen = length(nGeoRaw);
-        vec3 nGeo = nGeoLen > 1e-6 ? nGeoRaw / nGeoLen : nW;
-        float divNorm = clamp(1.0 - abs(dot(nW, nGeo)), 0.0, 1.0);
-        float usarGeo = max(smoothstep(0.06, 0.22, divNorm), 1.0 - smoothstep(0.24, 0.50, abs(nGeo.y)));
-        vec3 nTri = normalize(mix(nW, nGeo, usarGeo));
-        tNormTri = nTri;
-        vec3 tri = pow(abs(nTri), vec3(6.0));
-        tri /= max(1e-4, tri.x + tri.y + tri.z);
-        #ifdef TERRENO_BAJA
-        // En calidad baja: colapsar al eje dominante cuando supera 0.72 para mantener triplanar en paredes con ~1 muestreo
-        if (tri.y > 0.72) tri = vec3(0.0, 1.0, 0.0);
-        else if (tri.x > 0.72) tri = vec3(1.0, 0.0, 0.0);
-        else if (tri.z > 0.72) tri = vec3(0.0, 0.0, 1.0);
-        #endif
-        float pared = smoothstep(0.35, 0.68, 1.0 - abs(nTri.y));
+      col.mulAssign(mix(vec3(1.0), tonoP, wPrado.mul(mix(0.35, 1.0, lejosP))));
+    });
 
-        vec2 q = vPosMundo.xz;
-        vec2 qTri = vPosMundo.xz * tri.y + vPosMundo.zy * tri.x + vPosMundo.xy * tri.z;
-        vec2 ruido = (vec2(ruidoSuelo(q * 0.21), ruidoSuelo(q * 0.21 + 17.3)) - 0.5) * uRuptura * (1.0 - pared * 0.85);
-        vec2 su = (q + uTam * 0.5) / uTam * (uRes - 1.0) / uRes + 0.5 / uRes + ruido * 1.4 / uRes;
-        vec4 w0 = texture(uMezcla, vec3(su, 0.0)), w1 = texture(uMezcla, vec3(su, 1.0)), w2 = texture(uMezcla, vec3(su, 2.0)), w3 = texture(uMezcla, vec3(su, 3.0));
-        vec4 w4 = texture(uMezcla, vec3(su, 4.0)), w5 = texture(uMezcla, vec3(su, 5.0));
-        highp float pesos[24];
-        pesos[0] = w0.r; pesos[1] = w0.g; pesos[2] = w0.b; pesos[3] = w0.a;
-        pesos[4] = w1.r; pesos[5] = w1.g; pesos[6] = w1.b; pesos[7] = w1.a;
-        pesos[8] = w2.r; pesos[9] = w2.g; pesos[10] = w2.b; pesos[11] = w2.a;
-        pesos[12] = w3.r; pesos[13] = w3.g; pesos[14] = w3.b; pesos[15] = w3.a;
-        pesos[16] = w4.r; pesos[17] = w4.g; pesos[18] = w4.b; pesos[19] = w4.a;
-        pesos[20] = w5.r; pesos[21] = w5.g; pesos[22] = w5.b; pesos[23] = w5.a;
+    // Sombra de los árboles lejanos
+    If(u.uArb.x.greaterThan(0.5), () => {
+      const uvArb = vPosMundo.xz.div(u.uArb.x.mul(2.0)).add(0.5);
+      const gxArb = dFdx(uvArb), gyArb = dFdy(uvArb);
+      const vArb = u.uArb.z.mul(u.uArb.y.lessThan(1.0).select(
+        float(1.0),
+        smoothstep(u.uArb.y.mul(0.82), u.uArb.y.mul(1.12), length(cameraPosition.sub(vPosMundo)))
+      ));
+      If(vArb.greaterThan(0.01), () => {
+        const solArb = u.uDirSol.xz.div(max(u.uDirSol.y, 0.45)).div(u.uArb.x.mul(2.0));
+        const s0 = u.uArbHuella.sample(uvArb).grad(gxArb, gyArb).r.mul(0.9);
+        const s1 = u.uArbHuella.sample(uvArb.add(solArb.mul(4.5))).grad(gxArb, gyArb).r;
+        const s2 = u.uArbHuella.sample(uvArb.add(solArb.mul(9.0))).grad(gxArb, gyArb).r.mul(0.8);
+        col.mulAssign(float(1.0).sub(max(s0, max(s1, s2)).mul(0.70).mul(vArb)));
+      });
+    });
 
-        // Ruptura orgánica de alta frecuencia en el borde entre césped y tierra, gravilla, roca o arena
-        float wTG = pesos[2] + pesos[8] + pesos[3] + pesos[4] + pesos[16] + pesos[17] + pesos[18] + pesos[19] + pesos[20] + pesos[21] + pesos[23];
-        float wPast = pesos[0] + pesos[1] + pesos[9];
-        if (wTG > 0.01 && wPast > 0.01 && uRuptura > 0.5) {
-          float nTrans = fbmSuelo(qTri * 0.85 + vec2(3.7, -5.2)) * 0.65 + ruidoSuelo(qTri * 2.35 - vec2(8.1, 4.3)) * 0.35;
-          float sesgo = (nTrans - 0.5) * 0.56;
-          float fT = clamp(wTG + sesgo * min(wTG, wPast) * 3.4, 0.0, wTG + wPast);
-          float fP = max(0.0, wTG + wPast - fT);
-          float escT = wTG > 1e-4 ? fT / wTG : 1.0;
-          float escP = wPast > 1e-4 ? fP / wPast : 1.0;
-          pesos[2] *= escT; pesos[8] *= escT; pesos[3] *= escT; pesos[4] *= escT;
-          for (int i = 16; i < 22; i++) pesos[i] *= escT;
-          pesos[23] *= escT;
-          pesos[0] *= escP; pesos[1] *= escP; pesos[9] *= escP;
-        }
+    // Arena y roca mojadas
+    const tMojado = float(0.0).toVar();
+    const sobreMar = vPosMundo.y.sub(u.uMar);
+    If(sobreMar.lessThan(0.7).and(sobreMar.greaterThan(-1.2)), () => {
+      const tope = float(0.16).add(hS.ruidoSuelo(q.mul(0.22)).mul(0.2));
+      tMojado.assign(float(1.0).sub(smoothstep(tope, tope.add(0.12), sobreMar)).mul(smoothstep(-1.2, -0.3, sobreMar)));
+      col.mulAssign(mix(vec3(1.0), vec3(0.60, 0.56, 0.52), tMojado));
+    });
+    If(pared.greaterThan(0.05), () => {
+      const moja = rocaMojada(vPosMundo).mul(pared);
+      col.mulAssign(mix(vec3(1.0), vec3(0.50, 0.53, 0.57), moja));
+      tMojado.assign(max(tMojado, moja));
+    });
 
-        vec2 uvY = q / uEscala;
-        float escPared = uEscala * 1.15;
-        vec2 uvX = vPosMundo.zy / escPared;
-        vec2 uvZ = vPosMundo.xy / escPared;
-        vec2 dxY = dFdx(uvY), dyY = dFdy(uvY);
-        vec2 dxX = dFdx(uvX), dyX = dFdy(uvX);
-        vec2 dxZ = dFdx(uvZ), dyZ = dFdy(uvZ);
+    // Sombras de nubes procedurales y volumétricas (AllWeatherJS)
+    If(u.uSombraNubes.greaterThan(0.01), () => {
+      const qn = q.mul(0.0035).add(vec2(u.uTiempo.mul(0.012), u.uTiempo.mul(0.005)));
+      const nn = hS.ruidoSuelo(qn).mul(0.55)
+        .add(hS.ruidoSuelo(qn.mul(2.3).add(5.1)).mul(0.3))
+        .add(hS.ruidoSuelo(qn.mul(5.2).sub(2.7)).mul(0.15));
+      col.mulAssign(mix(1.0, 0.6, smoothstep(0.5, 0.66, nn).mul(u.uSombraNubes)));
+    });
+    If(u.uNubesAW.greaterThan(0.5), () => {
+      col.mulAssign(float(1.0).sub(cloudShadowTSL(u, vPosMundo).mul(0.62)));
+    });
 
-        // 1ª pasada: muestreo triplanar + cálculo de altura máxima para Height-Blending
-        vec3 accCol = vec3(0.0);
-        vec3 accNorm = vec3(0.0);
-        float accRough = 0.0;
-        float accAO = 0.0;
-        float totW = 0.0;
+    const roughOut = mix(mix(0.95, tRoughPbr, u.uPbrActivo), 0.42, tMojado.mul(0.62));
+    return TerrenoOutTSL(col, tNormPert, nTri, roughOut, tMojado);
+  })();
 
-        float maxScore = -1.0;
-        highp vec4 cMuestras[4];
-        highp vec4 nMuestras[4];
-        highp float wMuestras[4];
-        int nActivas = 0;
+  m.colorNode = resT.get('col');
+  m.roughnessNode = resT.get('rough');
 
-        // Selecciona las capas activas principales (máx 4 por fragmento: muy rápido y nítido)
-        #ifdef TERRENO_BAJA
-        const float TRI_MIN = 0.08;
-        const float W_MIN = 0.04;
-        #else
-        const float TRI_MIN = 0.02;
-        const float W_MIN = 0.015;
-        #endif
-        #ifdef DETALLE_ROCA
-        bool conRelieve = uPbrActivo > 0.5;
-        #else
-        const bool conRelieve = false;
-        #endif
-        // Una capa tan por debajo de la que manda que ni con toda su altura asomaría en la mezcla de abajo: no se lee
-        float profundidad = mix(0.65, 0.16, uPbrActivo), wMax = 0.0;
-        for (int i = 0; i < 24; i++) wMax = max(wMax, pesos[i]);
-        float wMin = max(W_MIN, wMax - profundidad - (uPbrActivo > 0.5 ? 0.42 : 0.0));
-        for (int i = 0; i < 24; i++) {
-          float w = pesos[i];
-          if (w <= wMin) continue;
-          vec4 ch = vec4(0.0), np = vec4(0.0), chE, npE;
-          vec3 nPertL = vec3(0.0);
-          if (tri.y > TRI_MIN) {
-            muestraCompleta(float(i), uvY, dxY, dyY, uRuptura, conRelieve, chE, npE);
-            ch += chE * tri.y; np += npE * tri.y;
-            vec2 g = conRelieve ? (npE.rg * 2.0 - 1.0) * tri.y : vec2(0.0);
-            nPertL += vec3(g.x, 0.0, g.y);
-          }
-          if (tri.x > TRI_MIN) {
-            muestraCompleta(float(i), uvX, dxX, dyX, uRuptura, conRelieve, chE, npE);
-            ch += chE * tri.x; np += npE * tri.x;
-            vec2 g = conRelieve ? (npE.rg * 2.0 - 1.0) * tri.x : vec2(0.0);
-            nPertL += vec3(0.0, g.y, g.x);
-          }
-          if (tri.z > TRI_MIN) {
-            muestraCompleta(float(i), uvZ, dxZ, dyZ, uRuptura, conRelieve, chE, npE);
-            ch += chE * tri.z; np += npE * tri.z;
-            vec2 g = conRelieve ? (npE.rg * 2.0 - 1.0) * tri.z : vec2(0.0);
-            nPertL += vec3(g.x, g.y, 0.0);
-          }
-          #ifdef DETALLE_ROCA
-          if (!conRelieve) np = vec4(0.5, 0.5, 0.94, 1.0);
-          #else
-          np = vec4(0.5, 0.5, 0.90, 1.0);
-          #endif
+  if (!baja) {
+    m.normalNode = Fn(() => {
+      const nW = resT.get('nTri');
+      const pert = resT.get('nPert').toVar();
+      If(u.uPbrActivo.greaterThan(0.5), () => {
+        const prN = smoothstep(0.12, 0.52, float(1.0).sub(abs(nW.y)));
+        pert.mulAssign(mix(0.84, 1.72, prN));
+        const pr = smoothstep(0.15, 0.56, float(1.0).sub(abs(nW.y)));
+        If(pr.greaterThan(0.01), () => {
+          const ejeX = abs(nW.x).greaterThan(abs(nW.z));
+          const pq = ejeX.select(vPosMundo.zy, vPosMundo.xy).mul(0.85);
+          const dn = hS.pendienteRuido(pq).add(hS.pendienteRuido(pq.mul(2.7).add(3.1)).mul(1.35));
+          const dm = hS.pendienteRuido(pq.mul(0.26).add(vec2(4.1, -2.3)));
+          const T = ejeX.select(vec3(0.0, 0.0, 1.0), vec3(1.0, 0.0, 0.0));
+          const B = vec3(0.0, 1.0, 0.0);
+          const huellaN = max(length(dFdx(vPosMundo)), length(dFdy(vPosMundo)));
+          const pMicro = T.mul(dn.x).add(B.mul(dn.y)).mul(0.50).mul(float(1.0).sub(smoothstep(0.12, 0.55, huellaN)));
+          const pMacro = T.mul(dm.x).add(B.mul(dm.y)).mul(0.28).mul(float(1.0).sub(smoothstep(0.6, 2.2, huellaN)));
+          pert.addAssign(pMicro.add(pMacro).mul(pr));
+        });
+      }).Else(() => {
+        pert.assign(vec3(0.0));
+      });
+      return normalize(normalViewGeometry.sub(cameraViewMatrix.toMat3().mul(pert)));
+    })();
 
-          float score = w + (uPbrActivo > 0.5 ? ch.a * 0.42 : 0.0);
-          if (score > maxScore) maxScore = score;
-          if (nActivas < 4) {
-            cMuestras[nActivas] = vec4(ch.rgb, score);
-            nMuestras[nActivas] = vec4(nPertL.x, nPertL.y, nPertL.z, np.b);
-            wMuestras[nActivas] = np.a; // guarda AO en wMuestras temporalmente
-            nActivas++;
-          } else {
-            accCol += ch.rgb * w * w;
-            accNorm += nPertL * w * w;
-            accRough += np.b * w * w;
-            accAO += np.a * w * w;
-            totW += w * w;
-          }
-        }
+    m.emissiveNode = Fn(() => {
+      const em = vec3(0.0).toVar();
+      If(u.uReboteActivo.greaterThan(0.5), () => {
+        const nW = resT.get('nTri');
+        const pendiente = float(1.0).sub(abs(nW.y));
+        const contra = clamp(dot(nW, normalize(u.uDirSol)).negate(), 0.0, 1.0).mul(smoothstep(0.2, 0.7, pendiente));
+        em.assign(resT.get('col').mul(u.uRebote).mul(smoothstep(0.32, 0.78, pendiente).mul(0.20).add(contra.mul(0.62))));
+      });
+      return em;
+    })();
+  }
 
-        // Height-Blending real: la textura más alta sobresale con borde natural en lugar de un fundido borroso
-        for (int k = 0; k < 4; k++) {
-          if (k >= nActivas) break;
-          float hw = max(cMuestras[k].a - (maxScore - profundidad), 0.0001);
-          hw = hw * hw;
-          accCol += cMuestras[k].rgb * hw;
-          accNorm += nMuestras[k].xyz * hw;
-          accRough += nMuestras[k].w * hw;
-          accAO += wMuestras[k] * hw;
-          totW += hw;
-        }
+  const esMontes = !!(opts && opts.montes);
+  m.outputNode = Fn(() => {
+    const outCol = output.rgb.toVar();
+    const dCamB = length(cameraPosition.sub(vPosMundo));
+    If(u.uNeblinaCalida.greaterThan(0.001), () => {
+      const fDistB = smoothstep(32.0, 140.0, dCamB);
+      const altRelB = smoothstep(5.0, 42.0, vPosMundo.y.sub(u.uBaseAltura));
+      const brumaC = clamp(fDistB.mul(0.24).add(fDistB.mul(altRelB).mul(0.22)).mul(u.uNeblinaCalida), 0.0, 0.42);
+      outCol.assign(mix(outCol, u.uColorBrumaCalida, brumaC));
+      const fLejosH = smoothstep(72.0, 310.0, dCamB);
+      const altHorizH = smoothstep(3.0, 52.0, vPosMundo.y.sub(u.uBaseAltura));
+      const brumaHorizH = clamp(
+        pow(fLejosH, 1.15).mul(float(0.42).add(altHorizH.mul(0.36)))
+          .mul(smoothstep(0.0, 0.38, u.uNeblinaCalida))
+          .mul(float(0.62).add(u.uNeblinaCalida.mul(0.38))),
+        0.0, 0.78
+      );
+      outCol.assign(mix(outCol, u.uColorBrumaCalida, brumaHorizH));
+    });
+    if (esMontes) {
+      outCol.assign(mix(outCol, u.uColorBrumaCalida, smoothstep(0.12, 0.95, dCamB.div(u.uTam.mul(0.5))).mul(0.62)));
+    }
+    return vec4(outCol, output.a);
+  })();
 
-        vec3 texBase = totW > 0.0 ? accCol / totW : vec3(0.5);
-        tNormPert = totW > 0.0 ? accNorm / totW : vec3(0.0);
-        tRoughPbr = totW > 0.0 ? clamp(accRough / totW, 0.25, 0.98) : 0.94;
-        float aoTex = totW > 0.0 ? clamp(accAO / totW, 0.60, 1.0) : 1.0;
-
-        // Césped: la foto es muy oscura (los huecos entre briznas mandan). Se aclara hacia el verde de las matas de
-        // js/pradera.js, para que los claros y la pradera lejana, donde ya no se dibujan matas, no parezcan tierra
-        float wHierba = clamp(pesos[0] + pesos[9] * 0.65, 0.0, 1.0);
-        if (wHierba > 0.01 && uPbrActivo > 0.5) {
-          vec3 oliva = mix(texBase, vec3(0.058, 0.070, 0.028), 0.30) * vec3(1.98, 2.14, 1.38);
-          texBase = mix(texBase, oliva, wHierba);
-        }
-
-        // Laderas y montañas rocosas: corrige el tono marrón/arena uniforme hacia piedra gris-pizarra húmeda
-        // y mezcla parches orgánicos de musgo/hierba oscura en las caras orientadas hacia arriba (normal Y + pendiente)
-        float wRocaPared = clamp(pesos[3] + pesos[16] + pesos[17] + pesos[18] + pesos[19] + pesos[20] + pesos[21] + pesos[22], 0.0, 1.0);
-        float wRocaOGrava = clamp(wRocaPared + pesos[8] * 0.45, 0.0, 1.0);
-        float ladera = smoothstep(0.14, 0.48, 1.0 - abs(nTri.y));
-        float noArido = clamp(1.0 - pesos[4] - pesos[5] - pesos[11] - pesos[22], 0.0, 1.0);
-        if (uPbrActivo > 0.5 && (wRocaOGrava > 0.04 || (ladera > 0.05 && pesos[2] > 0.08))) {
-          float varMin1 = fbmSuelo(qTri * 0.042 + vec2(vPosMundo.y * 0.028, 3.7));
-          float varMin2 = ruidoSuelo(qTri * 0.145 - vec2(vPosMundo.y * 0.06, -5.2));
-          float lumR = dot(texBase, vec3(0.2126, 0.7152, 0.0722));
-          // Piedra gris-pizarra natural con vetas frías y cálidas sutiles (elimina el marrón plano uniforme)
-          vec3 pizarraFria = mix(texBase, vec3(lumR), 0.56) * mix(vec3(0.76, 0.82, 0.90), vec3(0.95, 0.96, 0.97), varMin1);
-          vec3 pizarraVeta = mix(pizarraFria, pizarraFria * vec3(1.06, 1.02, 0.96), smoothstep(0.55, 0.88, varMin2) * 0.55);
-          float fPizarra = clamp((wRocaOGrava * (0.58 + 0.36 * ladera) + pesos[2] * ladera * 0.52) * uHumidoLadera * noArido, 0.0, 0.90);
-          texBase = mix(texBase, pizarraVeta, fPizarra);
-          tRoughPbr = mix(tRoughPbr, clamp(tRoughPbr * 0.88, 0.64, 0.92), fPizarra * 0.45);
-
-          // Parches orgánicos de musgo y hierba oscura en caras orientadas hacia arriba (repisas y laderas medias)
-          float nMusgo1 = fbmSuelo(qTri * 0.11 + vec2(8.3, -4.7));
-          float nMusgo2 = ruidoSuelo(qTri * 0.34 - vec2(3.1, 11.4));
-          float parcheMusgo = smoothstep(0.32, 0.74, nMusgo1 * 0.68 + nMusgo2 * 0.32);
-          float caraArriba = smoothstep(0.46, 0.86, nTri.y + (nMusgo1 - 0.5) * 0.24);
-          float bandaLadera = smoothstep(0.08, 0.24, 1.0 - abs(nTri.y)) * (1.0 - smoothstep(0.62, 0.86, 1.0 - abs(nTri.y)));
-          float pesoMusgo = clamp(caraArriba * (0.42 + 0.58 * bandaLadera) * parcheMusgo * clamp(wRocaOGrava + pesos[2] * 0.65, 0.0, 1.0) * uHumidoLadera * noArido, 0.0, 0.78);
-          if (pesoMusgo > 0.015) {
-            vec3 texMusgo = muestraCapa(9.0, uvY * 1.15, dxY, dyY, uRuptura);
-            float lumM = dot(texMusgo, vec3(0.2126, 0.7152, 0.0722));
-            vec3 musgoOsc = mix(texMusgo, vec3(lumM), 0.18) * mix(vec3(0.66, 0.80, 0.60), vec3(0.84, 0.92, 0.68), nMusgo2);
-            texBase = mix(texBase, musgoOsc, pesoMusgo);
-            tRoughPbr = mix(tRoughPbr, 0.91, pesoMusgo * 0.65);
-          }
-        }
-
-        // Roca con nieve (capa 22): acumulación natural de nieve blanca en repisas/caras superiores manteniendo grietas oscuras en vertical
-        if (pesos[22] > 0.01 && uPbrActivo > 0.5) {
-          float nNieveT = (ruidoSuelo(qTri * 0.35 + 1.9) - 0.5) * 0.22;
-          float repisaNieve = smoothstep(0.44, 0.82, nTri.y + nNieveT) * clamp(pesos[22], 0.0, 1.0);
-          texBase = mix(texBase, vec3(0.90, 0.94, 0.98), repisaNieve * 0.65);
-          tRoughPbr = mix(tRoughPbr, 0.68, repisaNieve * 0.45);
-        }
-
-        diffuseColor.rgb *= mix(vec3(0.52), texBase, 0.28 + 0.72 * uPbrActivo);
-
-        // Estratos rocosos, contraste macro de grietas/concavidades y oclusión ambiental de micro-cavidades
-        if (uPbrActivo > 0.5) {
-          float pesoMacro = max(pared, ladera * 0.82) * (0.45 + 0.55 * wRocaOGrava);
-          if (pesoMacro > 0.002) {
-            float estrato = 0.84 + 0.24 * smoothstep(-0.38, 0.38, sin(vPosMundo.y * 0.58 + ruidoSuelo(qTri * 0.032) * 5.2)) + 0.07 * sin(vPosMundo.y * 2.15);
-            vec2 pMacro = abs(nTri.x) > abs(nTri.z) ? vPosMundo.zy : vPosMundo.xy;
-            float macroOnd = fbmSuelo(pMacro * 0.034 + vec2(vPosMundo.x * 0.016 - vPosMundo.z * 0.016, 2.4));
-            float grietaMacro = fbmSuelo(vec2(pMacro.x * 0.105 + macroOnd * 1.55, pMacro.y * 0.062 - macroOnd * 1.0) + vec2(7.3, -4.1));
-            float fractura = ruidoSuelo(pMacro * 0.26 + vec2(macroOnd * 2.1, -grietaMacro * 1.8));
-            float cavidadMacro = mix(0.64, 1.20, smoothstep(0.18, 0.82, macroOnd))
-                               * mix(0.68, 1.08, smoothstep(0.12, 0.54, grietaMacro))
-                               * mix(0.84, 1.12, smoothstep(0.22, 0.78, fractura));
-            diffuseColor.rgb *= mix(1.0, estrato * cavidadMacro, pesoMacro);
-          }
-          float aoMicro = (0.86 + 0.18 * ruidoSuelo(qTri * 0.65 + 4.2)) * mix(1.0, aoTex, 0.74);
-          diffuseColor.rgb *= aoMicro;
-        }
-        // Variación cromática a gran escala (ruptura de repetición en llanuras y laderas)
-        if (uRuptura > 0.5) {
-          float mg = ruidoSuelo(qTri * 0.009 + 11.0) * 0.6 + ruidoSuelo(qTri * 0.018 - 4.0) * 0.4;
-          vec3 tFrioVar = mix(vec3(0.92, 0.93, 0.95), vec3(0.88, 0.92, 0.97), uHumidoLadera * ladera * 0.65);
-          vec3 tCalVar = mix(vec3(1.08, 1.03, 0.94), vec3(1.04, 1.03, 0.98), uHumidoLadera * ladera * 0.65);
-          diffuseColor.rgb *= mix(tFrioVar, tCalVar, mg);
-        }
-        // Praderas y colinas, sobre todo a lo lejos, donde ya no hay matas (js/pradera.js): manchas de pasto seco y frondoso,
-        // y matojos con su lado de luz y su lado de sombra. Cada escala se apaga cuando ya no cabe en un píxel
-        {
-          vec2 pP = vPosMundo.xz;
-          vec2 dxP = dFdx(pP), dyP = dFdy(pP);
-          float huellaP = max(length(dxP), length(dyP)), distP = max(0.01, length(cameraPosition - vPosMundo));
-          float wPrado = clamp(pesos[0] + pesos[1] + pesos[9], 0.0, 1.0);
-          diffuseColor.rgb *= mix(vec3(1.0), vec3(1.42, 1.30, 1.06), pesos[0] * (1.0 - smoothstep(20.0, 90.0, distP))); // de cerca, el césped de la foto a juego con las briznas
-          if (wPrado > 0.02) {
-            float lejosP = smoothstep(18.0, 110.0, distP);
-            vec2 pW = pP + (vec2(ruidoSuelo(pP * 0.021 + 3.7), ruidoSuelo(pP * 0.021 - 8.3)) - 0.5) * 26.0;
-            float nA = fbmSuelo(pW * 0.027 + 1.9), nB = fbmSuelo(pW * 0.061 - 4.4) + (ruidoSuelo(pP * 0.31 + 5.3) - 0.5) * 0.30 + (ruidoSuelo(pP * 0.83 - 2.1) - 0.5) * 0.16; // borde deshilachado
-            float seca = smoothstep(0.50, 0.74, nA * 0.62 + nB * 0.38 + (1.0 - abs(nTri.y)) * 0.9); // las cuestas escurren y se secan antes
-            float frondosa = smoothstep(0.52, 0.76, nB * 0.65 + (1.0 - nA) * 0.35);
-            vec3 tonoP = mix(vec3(1.0), vec3(1.62, 1.26, 0.98), seca * 0.8);
-            tonoP = mix(tonoP, vec3(0.62, 0.74, 0.66), frondosa * 0.75);
-            #ifdef DETALLE_ROCA
-            vec2 solP = normalize(uDirSol.xz + vec2(0.0001));
-            float fA = 1.0 - smoothstep(0.35, 1.0, huellaP * 0.42), fB = 1.0 - smoothstep(0.35, 1.0, huellaP * 0.13);
-            float rA = ruidoSuelo(pP * 0.42), rB = ruidoSuelo(pP * 0.13 + 7.7);
-            float luzP = (rA - ruidoSuelo(pP * 0.42 + solP * 0.35)) * fA + (rB - ruidoSuelo(pP * 0.13 + 7.7 + solP * 0.35)) * fB;
-            float mataP = smoothstep(0.56, 0.80, rA * 0.6 + rB * 0.4) * fA;
-            tonoP *= (1.0 + luzP * 0.6) * (1.0 - mataP * 0.30);
-            // Matas dibujadas en el suelo, donde acaban las de verdad: cada una se estira hacia el fondo según lo rasante
-            // que se mira, así que parece de pie. Base oscura, punta clara
-            vec3 haciaP = (vPosMundo - cameraPosition) / distP;
-            float cenitP = abs(dot(haciaP, nTri)); // vistas desde arriba serían puntitos: ahí no se pintan
-            float matasP = uMatas * smoothstep(70.0, 135.0, distP) * (1.0 - smoothstep(0.30, 0.52, cenitP));
-            if (matasP > 0.01) {
-              vec2 fondoP = normalize(haciaP.xz + vec2(0.0001)), ladoP = vec2(-fondoP.y, fondoP.x);
-              float rasP = max(cenitP, 0.22);
-              float finoP = 1.0 - smoothstep(0.35, 1.1, sqrt(length(dxP) * length(dyP)));
-              float luzMata = 0.0, hayMata = 0.0;
-              for (int k = 0; k < 2; k++) {
-                float tamC = k == 0 ? 2.1 : 3.4;
-                vec2 cP = pP / tamC + float(k) * vec2(17.3, 9.1), iP = floor(cP);
-                vec3 aP = fract(sin(vec3(dot(iP, vec2(127.1, 311.7)), dot(iP, vec2(269.5, 183.3)), dot(iP, vec2(419.2, 371.9)))) * 43758.5453);
-                vec2 dP = (fract(cP) - 0.22 - aP.xy * 0.56) * tamC;
-                float altoM = (0.34 + 0.42 * aP.z) * (k == 0 ? 1.0 : 1.5), uM = dot(dP, fondoP) * rasP / altoM; // 0 raíz … 1 punta
-                float anchoM = altoM * 0.75 * (1.0 - 0.45 * uM);
-                float m = smoothstep(-0.12, 0.04, uM) * (1.0 - smoothstep(0.75, 1.05, uM)) * (1.0 - smoothstep(anchoM * 0.55, anchoM, abs(dot(dP, ladoP))));
-                m *= step(aP.x * 0.6 + aP.z * 0.4, 0.22 + 0.62 * nB);
-                luzMata = mix(luzMata, uM, m); hayMata = max(hayMata, m);
-              }
-              tonoP *= mix(vec3(1.0), mix(vec3(0.58, 0.60, 0.60), vec3(2.15, 2.25, 1.55), smoothstep(0.05, 0.7, luzMata)), hayMata * matasP * finoP * 0.9);
-            }
-            #endif
-            diffuseColor.rgb *= mix(vec3(1.0), tonoP, wPrado * mix(0.35, 1.0, lejosP));
-          }
-        }
-        // Sombra de los árboles que ya no la proyectan (lejanos; en calidad baja, todos): bajo la copa y estirada desde el sol
-        if (uArb.x > 0.5) {
-          vec2 uvArb = vPosMundo.xz / (2.0 * uArb.x) + 0.5, gxArb = dFdx(uvArb), gyArb = dFdy(uvArb);
-          float vArb = uArb.z * (uArb.y < 1.0 ? 1.0 : smoothstep(uArb.y * 0.82, uArb.y * 1.12, length(cameraPosition - vPosMundo)));
-          if (vArb > 0.01) {
-            vec2 solArb = uDirSol.xz / max(uDirSol.y, 0.45) / (2.0 * uArb.x);
-            float sArb = max(textureGrad(uArbHuella, uvArb, gxArb, gyArb).r * 0.9, max(textureGrad(uArbHuella, uvArb + solArb * 4.5, gxArb, gyArb).r, textureGrad(uArbHuella, uvArb + solArb * 9.0, gxArb, gyArb).r * 0.8));
-            diffuseColor.rgb *= 1.0 - 0.70 * sArb * vArb;
-          }
-        }
-        // Arena (o roca) mojada donde llega el agua: más oscura y brillante, con el filo irregular
-        tMojado = 0.0;
-        float sobreMar = vPosMundo.y - uMar;
-        if (sobreMar < 0.7 && sobreMar > -1.2) {
-          float tope = 0.16 + 0.2 * ruidoSuelo(q * 0.22);
-          tMojado = (1.0 - smoothstep(tope, tope + 0.12, sobreMar)) * smoothstep(-1.2, -0.3, sobreMar);
-          diffuseColor.rgb *= mix(vec3(1.0), vec3(0.60, 0.56, 0.52), tMojado);
-        }
-        if (pared > 0.05) {
-          float moja = rocaMojada(vPosMundo) * pared;
-          diffuseColor.rgb *= mix(vec3(1.0), vec3(0.50, 0.53, 0.57), moja);
-          tMojado = max(tMojado, moja);
-        }
-        // Sombras de las nubes en movimiento
-        if (uSombraNubes > 0.01) {
-          vec2 qn = q * 0.0035 + uTiempo * vec2(0.012, 0.005);
-          float nn = ruidoSuelo(qn) * 0.55 + ruidoSuelo(qn * 2.3 + 5.1) * 0.3 + ruidoSuelo(qn * 5.2 - 2.7) * 0.15;
-          diffuseColor.rgb *= mix(1.0, 0.6, smoothstep(0.5, 0.66, nn) * uSombraNubes);
-        }
-        // Nubes volumétricas: la sombra real de las nubes del cielo (proyectada desde el sol)
-        if (uNubesAW > 0.5) diffuseColor.rgb *= 1.0 - 0.62 * cloudShadow(vPosMundo);
-      }`)
-      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-      roughnessFactor = mix(mix(0.95, tRoughPbr, uPbrActivo), 0.42, tMojado * 0.62);`)
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-      #ifdef DETALLE_ROCA
-      if (uPbrActivo > 0.5) {
-        // 1) Normal triplanar real desde uCapasNorm (intensificada desde laderas medias para quitar el aspecto liso)
-        vec3 nW = tNormTri;
-        float prN = smoothstep(0.12, 0.52, 1.0 - abs(nW.y));
-        vec3 pert = tNormPert * mix(0.84, 1.72, prN);
-        // 2) Relieve procedural multi-escala (facetas macro + micro-grietas) desde colinas medias hasta acantilados
-        float pr = smoothstep(0.15, 0.56, 1.0 - abs(nW.y));
-        if (pr > 0.01) {
-          bool ejeX = abs(nW.x) > abs(nW.z);
-          vec2 pq = (ejeX ? vPosMundo.zy : vPosMundo.xy) * 0.85;
-          vec2 dn = pendienteRuido(pq) + 1.35 * pendienteRuido(pq * 2.7 + 3.1), dm = pendienteRuido(pq * 0.26 + vec2(4.1, -2.3));
-          vec3 T = ejeX ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0), B = vec3(0.0, 1.0, 0.0);
-          // Lo que ya no cabe en un píxel se apaga: si no, la roca lejana sale granulada
-          float huellaN = max(length(dFdx(vPosMundo)), length(dFdy(vPosMundo)));
-          pert += ((T * dn.x + B * dn.y) * 0.50 * (1.0 - smoothstep(0.12, 0.55, huellaN)) + (T * dm.x + B * dm.y) * 0.28 * (1.0 - smoothstep(0.6, 2.2, huellaN))) * pr;
-        }
-        normal = normalize(normal - mat3(viewMatrix) * pert);
-      }
-      #endif`)
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-      #ifdef DETALLE_ROCA
-      if (uReboteActivo > 0.5) {
-        vec3 nW = tNormTri;
-        float contra = clamp(-dot(nW, normalize(uDirSol)), 0.0, 1.0) * smoothstep(0.2, 0.7, 1.0 - abs(nW.y));
-        totalEmissiveRadiance += diffuseColor.rgb * uRebote * (0.20 * smoothstep(0.32, 0.78, 1.0 - abs(nW.y)) + contra * 0.62);
-      }
-      #endif`)
-      .replace('#include <fog_fragment>', `#include <fog_fragment>
-      {
-        if (uNeblinaCalida > 0.001) {
-          float dCamB = length(cameraPosition - vPosMundo);
-          float fDistB = smoothstep(32.0, 140.0, dCamB);
-          float altRelB = smoothstep(5.0, 42.0, vPosMundo.y - uBaseAltura);
-          #ifdef USE_FOG
-            vec3 colAtm = mix(fogColor, uColorBrumaCalida, 0.32);
-          #else
-            vec3 colAtm = uColorBrumaCalida;
-          #endif
-          float brumaC = clamp((fDistB * 0.24 + fDistB * altRelB * 0.22) * uNeblinaCalida, 0.0, 0.42);
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, colAtm, brumaC);
-          // Fusión gradual de las colinas 3D medias y lejanas con el horizonte brumoso del cielo/skybox
-          float fLejosH = smoothstep(72.0, 310.0, dCamB);
-          float altHorizH = smoothstep(3.0, 52.0, vPosMundo.y - uBaseAltura);
-          float brumaHorizH = clamp(pow(fLejosH, 1.15) * (0.42 + 0.36 * altHorizH) * smoothstep(0.0, 0.38, uNeblinaCalida) * (0.62 + 0.38 * uNeblinaCalida), 0.0, 0.78);
-          #ifdef USE_FOG
-            vec3 colHorizH = mix(uColorBrumaCalida, fogColor, 0.84);
-          #else
-            vec3 colHorizH = uColorBrumaCalida;
-          #endif
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, colHorizH, brumaHorizH);
-        }
-        #if defined(BORDE_MONTES) && defined(USE_FOG)
-          // Sierra del borde (js/montes-borde.js): cuanto más al fondo, más se funde con el cielo, sea cual sea el tamaño del mapa
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, 0.62 * smoothstep(0.12, 0.95, length(cameraPosition - vPosMundo) / (uTam * 0.5)));
-        #endif
-      }`);
-  };
-  m.customProgramCacheKey = () => 'terreno-triplanar-pbr-28' + (baja ? 'b' : '') + (opts && opts.montes ? 'm' : '');
   return m;
 }
 
 // Material PBR triplanar para formaciones rocosas de acantilado (InstancedMesh):
-// Comparte EXACTAMENTE las mismas texturas, escala, tintes, relieve normal, rebote solar y bruma que materialTerreno
-// para que los contrafuertes y salientes se fundan orgánicamente con la pared de la montaña.
+// Comparte los nodos uniformes y texturas TSL de materialTerreno.
 const ESTILO_FORMACION_ID = {
   caliza_estratificada: 0,
   granito_anguloso: 1,
@@ -1060,7 +1255,7 @@ export function materialFormacionAcantilado(terrenoMat, estilo, capaDefecto) {
   const estId = ESTILO_FORMACION_ID[estilo] != null ? ESTILO_FORMACION_ID[estilo] : 1;
   const esObsidiana = estId === 3;
   const esBasalto = estId === 2;
-  const m = new THREE.MeshStandardMaterial({
+  const m = new THREE.MeshStandardNodeMaterial({
     vertexColors: true,
     roughness: esObsidiana ? 0.24 : (esBasalto ? 0.64 : 0.92),
     metalness: esObsidiana ? 0.16 : (esBasalto ? 0.04 : 0.0),
@@ -1070,445 +1265,426 @@ export function materialFormacionAcantilado(terrenoMat, estilo, capaDefecto) {
   if (!srcU) return m;
 
   const uForm = {
-    uEstiloFormacion: { value: estId },
-    uCapaRocaDef: { value: capaDefecto != null ? capaDefecto : 16 }
+    uEstiloFormacion: uniform(estId),
+    uCapaRocaDef: uniform(capaDefecto != null ? capaDefecto : 16)
   };
   m.userData.u = srcU;
   m.userData.uFormacion = uForm;
+  m.userData.tslTipo = 'formacion-acantilado';
 
-  m.onBeforeCompile = sh => {
-    Object.assign(sh.uniforms, srcU, uForm);
-    sh.defines = Object.assign({}, sh.defines, { DETALLE_ROCA: 1 });
-    sh.vertexShader = 'varying vec3 vPosMundo;\nvarying vec3 vNormMundo;\n' + sh.vertexShader.replace(
-      '#include <worldpos_vertex>',
-      `#include <worldpos_vertex>
-      {
-        vec4 wpF = vec4(transformed, 1.0);
-        vec3 wnF = objectNormal;
-        #ifdef USE_INSTANCING
-          wpF = instanceMatrix * wpF;
-          wnF = mat3(instanceMatrix) * wnF;
-        #endif
-        vPosMundo = (modelMatrix * wpF).xyz;
-        vNormMundo = normalize(mat3(modelMatrix) * wnF);
-      }`
-    );
-    sh.fragmentShader = `varying vec3 vPosMundo; varying vec3 vNormMundo;
-      uniform highp sampler2DArray uMezcla;
-      uniform float uTam, uRes, uEscala, uTiempo, uSombraNubes, uPbrActivo, uRuptura, uReboteActivo;
-      uniform float uNubesAW;
-      ${GLSL_SOMBRA_NUBES_AW}
-      uniform float uNeblinaCalida, uBaseAltura, uHumidoLadera, uEstiloFormacion, uCapaRocaDef;
-      uniform vec3 uDirSol, uRebote, uColorBrumaCalida;
-      vec3 tNormPert;
-      float tRoughPbr, tMojado;
-      ${GLSL_CAPA}
-      ${GLSL_MOJADA}
-    ` + sh.fragmentShader
-      .replace('#include <map_fragment>', `
-      tNormPert = vec3(0.0);
-      tRoughPbr = 0.90;
-      {
-        vec2 q = vPosMundo.xz;
-        vec2 ruido = (vec2(ruidoSuelo(q * 0.21), ruidoSuelo(q * 0.21 + 17.3)) - 0.5) * uRuptura;
-        vec2 su = (q + uTam * 0.5) / uTam * (uRes - 1.0) / uRes + 0.5 / uRes + ruido * 1.4 / uRes;
-        vec4 w0 = texture(uMezcla, vec3(su, 0.0));
-        vec4 w4 = texture(uMezcla, vec3(su, 4.0));
-        vec4 w5 = texture(uMezcla, vec3(su, 5.0));
+  const hS = crearHelpersSuelo(srcU.uCapas, srcU.uCapasNorm, srcU.uRuido);
+  const rocaMojada = hS.rocaMojada(srcU.uMojada);
+  const vPosMundo = varying(positionWorld, 'vPosForm');
+  const vNormMundo = varying(normalWorldGeometry, 'vNormForm');
 
-        // Muestreamos únicamente las capas de roca presentes en la pared del acantilado (3 y 16..22)
-        // para que nunca se filtre césped o tierra del valle sobre las caras del contrafuerte.
-        float rCapas[8];
-        float rPesos[8];
-        rCapas[0] = 3.0;  rPesos[0] = w0.a;
-        rCapas[1] = 16.0; rPesos[1] = w4.r;
-        rCapas[2] = 17.0; rPesos[2] = w4.g;
-        rCapas[3] = 18.0; rPesos[3] = w4.b;
-        rCapas[4] = 19.0; rPesos[4] = w4.a;
-        rCapas[5] = 20.0; rPesos[5] = w5.r;
-        rCapas[6] = 21.0; rPesos[6] = w5.g;
-        rCapas[7] = 22.0; rPesos[7] = w5.b;
+  const resF = Fn(() => {
+    const q = vPosMundo.xz;
+    const ruidoUv = vec2(hS.ruidoSuelo(q.mul(0.21)), hS.ruidoSuelo(q.mul(0.21).add(17.3))).sub(0.5).mul(srcU.uRuptura);
+    const su = q.add(srcU.uTam.mul(0.5)).div(srcU.uTam)
+      .mul(srcU.uRes.sub(1.0).div(srcU.uRes))
+      .add(float(0.5).div(srcU.uRes))
+      .add(ruidoUv.mul(1.4).div(srcU.uRes));
 
-        float sumR = rPesos[0] + rPesos[1] + rPesos[2] + rPesos[3] + rPesos[4] + rPesos[5] + rPesos[6] + rPesos[7];
-        float wDef = max(0.0, 0.35 - sumR);
-        float totR = sumR + wDef;
+    const w0 = srcU.uMezcla.sample(su).depth(int(0));
+    const w4 = srcU.uMezcla.sample(su).depth(int(4));
+    const w5 = srcU.uMezcla.sample(su).depth(int(5));
 
-        vec3 nW = normalize(vNormMundo);
-        // En el canto de una repisa la normal suavizada mira a otro lado que la cara: manda la cara, o la foto se estira
-        vec3 nGeo = normalize(cross(dFdx(vPosMundo), dFdy(vPosMundo)));
-        nGeo *= sign(dot(nGeo, nW) + 1e-5);
-        vec3 tri = pow(abs(normalize(mix(nW, nGeo, smoothstep(0.05, 0.25, 1.0 - dot(nW, nGeo))))), vec3(4.0));
-        tri /= max(1e-4, tri.x + tri.y + tri.z);
+    const rCapas = array([float(3), float(16), float(17), float(18), float(19), float(20), float(21), float(22)]);
+    const rPesos = array([w0.a, w4.r, w4.g, w4.b, w4.a, w5.r, w5.g, w5.b]);
+    const sumR = w0.a.add(w4.r).add(w4.g).add(w4.b).add(w4.a).add(w5.r).add(w5.g).add(w5.b);
+    const wDef = max(0.0, float(0.35).sub(sumR));
+    const totR = max(0.0001, sumR.add(wDef));
 
-        float escPared = uEscala * 1.38;
-        vec2 uvY = q / escPared;
-        vec2 uvX = vPosMundo.zy / escPared;
-        vec2 uvZ = vPosMundo.xy / escPared;
-        vec2 dxY = dFdx(uvY), dyY = dFdy(uvY);
-        vec2 dxX = dFdx(uvX), dyX = dFdy(uvX);
-        vec2 dxZ = dFdx(uvZ), dyZ = dFdy(uvZ);
+    const nW = normalize(vNormMundo);
+    const nGeoRaw = cross(dFdx(vPosMundo), dFdy(vPosMundo));
+    const nGeoLen = length(nGeoRaw);
+    const nGeo = nGeoLen.greaterThan(1e-6).select(nGeoRaw.div(max(nGeoLen, 1e-6)), nW).toVar();
+    nGeo.mulAssign(sign(dot(nGeo, nW).add(1e-5)));
+    const triRaw = pow(abs(normalize(mix(nW, nGeo, smoothstep(0.05, 0.25, float(1.0).sub(dot(nW, nGeo)))))), vec3(4.0));
+    const tri = triRaw.div(max(1e-4, triRaw.x.add(triRaw.y).add(triRaw.z)));
 
-        vec3 accCol = vec3(0.0);
-        vec3 accNorm = vec3(0.0);
-        float accRough = 0.0;
-        float accAO = 0.0;
-        float totW = 0.0;
+    const escPared = srcU.uEscala.mul(1.38);
+    const uvY = q.div(escPared);
+    const uvX = vPosMundo.zy.div(escPared);
+    const uvZ = vPosMundo.xy.div(escPared);
+    const dxY = dFdx(uvY), dyY = dFdy(uvY);
+    const dxX = dFdx(uvX), dyX = dFdy(uvX);
+    const dxZ = dFdx(uvZ), dyZ = dFdy(uvZ);
 
-        float maxScore = -1.0;
-        highp vec4 cMuestras[4];
-        highp vec4 nMuestras[4];
-        highp float wMuestras[4];
-        int nActivas = 0;
+    const accCol = vec3(0.0).toVar();
+    const accNorm = vec3(0.0).toVar();
+    const accRough = float(0.0).toVar();
+    const accAO = float(0.0).toVar();
+    const totW = float(0.0).toVar();
+    const maxScore = float(-1.0).toVar();
+    const cMuestras = array([vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)]).toVar();
+    const nMuestras = array([vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)]).toVar();
+    const wMuestras = array([float(0.0), float(0.0), float(0.0), float(0.0)]).toVar();
+    const nActivas = int(0).toVar();
+    const conRelieve = srcU.uPbrActivo.greaterThan(0.5).select(float(1.0), float(0.0));
 
-        bool conRelieve = uPbrActivo > 0.5;
-        for (int idx = 0; idx < 9; idx++) {
-          float capa = idx < 8 ? rCapas[idx] : uCapaRocaDef;
-          float w = (idx < 8 ? rPesos[idx] : wDef) / max(0.0001, totR);
-          if (w <= 0.02) continue;
-          vec4 ch = vec4(0.0), np = vec4(0.0), chE, npE;
-          vec3 nPertL = vec3(0.0);
-          if (tri.y > 0.02) {
-            muestraCompleta(capa, uvY, dxY, dyY, uRuptura, conRelieve, chE, npE);
-            ch += chE * tri.y; np += npE * tri.y;
-            vec2 g = conRelieve ? (npE.rg * 2.0 - 1.0) * tri.y : vec2(0.0);
-            nPertL += vec3(g.x, 0.0, g.y);
-          }
-          if (tri.x > 0.02) {
-            muestraCompleta(capa, uvX, dxX, dyX, uRuptura, conRelieve, chE, npE);
-            ch += chE * tri.x; np += npE * tri.x;
-            vec2 g = conRelieve ? (npE.rg * 2.0 - 1.0) * tri.x : vec2(0.0);
-            nPertL += vec3(0.0, g.y, g.x);
-          }
-          if (tri.z > 0.02) {
-            muestraCompleta(capa, uvZ, dxZ, dyZ, uRuptura, conRelieve, chE, npE);
-            ch += chE * tri.z; np += npE * tri.z;
-            vec2 g = conRelieve ? (npE.rg * 2.0 - 1.0) * tri.z : vec2(0.0);
-            nPertL += vec3(g.x, g.y, 0.0);
-          }
-          if (!conRelieve) np = vec4(0.5, 0.5, 0.94, 1.0);
+    Loop({ start: 0, end: 9, type: 'int', condition: '<' }, ({ i }) => {
+      const esDef = i.greaterThanEqual(8);
+      const capa = esDef.select(uForm.uCapaRocaDef, rCapas.element(i));
+      const w = esDef.select(wDef, rPesos.element(i)).div(totR);
+      If(w.lessThanEqual(0.02), () => { Continue(); });
+      const ch = vec4(0.0).toVar();
+      const np = vec4(0.0).toVar();
+      const nPertL = vec3(0.0).toVar();
+      If(tri.y.greaterThan(0.02), () => {
+        const res = hS.muestraCompleta(capa, uvY, dxY, dyY, srcU.uRuptura, conRelieve);
+        const chE = res.get('ch'), npE = res.get('np');
+        ch.addAssign(chE.mul(tri.y));
+        np.addAssign(npE.mul(tri.y));
+        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.y), vec2(0.0));
+        nPertL.addAssign(vec3(g.x, 0.0, g.y));
+      });
+      If(tri.x.greaterThan(0.02), () => {
+        const res = hS.muestraCompleta(capa, uvX, dxX, dyX, srcU.uRuptura, conRelieve);
+        const chE = res.get('ch'), npE = res.get('np');
+        ch.addAssign(chE.mul(tri.x));
+        np.addAssign(npE.mul(tri.x));
+        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.x), vec2(0.0));
+        nPertL.addAssign(vec3(0.0, g.y, g.x));
+      });
+      If(tri.z.greaterThan(0.02), () => {
+        const res = hS.muestraCompleta(capa, uvZ, dxZ, dyZ, srcU.uRuptura, conRelieve);
+        const chE = res.get('ch'), npE = res.get('np');
+        ch.addAssign(chE.mul(tri.z));
+        np.addAssign(npE.mul(tri.z));
+        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.z), vec2(0.0));
+        nPertL.addAssign(vec3(g.x, g.y, 0.0));
+      });
+      If(conRelieve.lessThan(0.5), () => { np.assign(vec4(0.5, 0.5, 0.94, 1.0)); });
 
-          float score = w + (uPbrActivo > 0.5 ? ch.a * 0.42 : 0.0);
-          if (score > maxScore) maxScore = score;
-          if (nActivas < 4) {
-            cMuestras[nActivas] = vec4(ch.rgb, score);
-            nMuestras[nActivas] = vec4(nPertL.x, nPertL.y, nPertL.z, np.b);
-            wMuestras[nActivas] = np.a;
-            nActivas++;
-          } else {
-            accCol += ch.rgb * w * w;
-            accNorm += nPertL * w * w;
-            accRough += np.b * w * w;
-            accAO += np.a * w * w;
-            totW += w * w;
-          }
-        }
+      const score = w.add(srcU.uPbrActivo.greaterThan(0.5).select(ch.a.mul(0.42), float(0.0)));
+      maxScore.assign(max(maxScore, score));
+      If(nActivas.lessThan(4), () => {
+        cMuestras.element(nActivas).assign(vec4(ch.rgb, score));
+        nMuestras.element(nActivas).assign(vec4(nPertL.x, nPertL.y, nPertL.z, np.b));
+        wMuestras.element(nActivas).assign(np.a);
+        nActivas.addAssign(1);
+      }).Else(() => {
+        const w2 = w.mul(w);
+        accCol.addAssign(ch.rgb.mul(w2));
+        accNorm.addAssign(nPertL.mul(w2));
+        accRough.addAssign(np.b.mul(w2));
+        accAO.addAssign(np.a.mul(w2));
+        totW.addAssign(w2);
+      });
+    });
 
-        float profundidad = mix(0.65, 0.16, uPbrActivo);
-        for (int k = 0; k < 4; k++) {
-          if (k >= nActivas) break;
-          float hw = max(cMuestras[k].a - (maxScore - profundidad), 0.0001);
-          hw = hw * hw;
-          accCol += cMuestras[k].rgb * hw;
-          accNorm += nMuestras[k].xyz * hw;
-          accRough += nMuestras[k].w * hw;
-          accAO += wMuestras[k] * hw;
-          totW += hw;
-        }
+    const profundidad = mix(0.65, 0.16, srcU.uPbrActivo);
+    Loop({ start: 0, end: 4, type: 'int', condition: '<' }, ({ i }) => {
+      If(i.greaterThanEqual(nActivas), () => { Break(); });
+      const hw0 = max(cMuestras.element(i).a.sub(maxScore.sub(profundidad)), 0.0001);
+      const hw = hw0.mul(hw0);
+      accCol.addAssign(cMuestras.element(i).rgb.mul(hw));
+      accNorm.addAssign(nMuestras.element(i).xyz.mul(hw));
+      accRough.addAssign(nMuestras.element(i).w.mul(hw));
+      accAO.addAssign(wMuestras.element(i).mul(hw));
+      totW.addAssign(hw);
+    });
 
-        vec3 texBase = totW > 0.0 ? accCol / totW : vec3(0.5);
-        tNormPert = totW > 0.0 ? accNorm / totW : vec3(0.0);
-        tRoughPbr = totW > 0.0 ? clamp(accRough / totW, 0.25, 0.98) : 0.92;
-        float aoTex = totW > 0.0 ? clamp(accAO / totW, 0.62, 1.0) : 1.0;
+    const texBase = totW.greaterThan(0.0).select(accCol.div(max(totW, 1e-6)), vec3(0.5)).toVar();
+    const tNormPert = totW.greaterThan(0.0).select(accNorm.div(max(totW, 1e-6)), vec3(0.0));
+    const tRoughPbr = totW.greaterThan(0.0).select(clamp(accRough.div(max(totW, 1e-6)), 0.25, 0.98), float(0.92)).toVar();
+    const aoTex = totW.greaterThan(0.0).select(clamp(accAO.div(max(totW, 1e-6)), 0.62, 1.0), float(1.0));
 
-        // Igualar exactamente el balance mineral gris-pizarra y parches de musgo superior del acantilado
-        if (uPbrActivo > 0.5) {
-          float varMineral = fbmSuelo(vPosMundo.xy * 0.045 + vec2(vPosMundo.z * 0.035, 3.7));
-          float lumF = dot(texBase, vec3(0.2126, 0.7152, 0.0722));
-          vec3 pizarraF = mix(texBase, vec3(lumF), 0.52) * mix(vec3(0.78, 0.84, 0.92), vec3(0.96, 0.97, 0.98), varMineral);
-          float wNevadaF = (rPesos[7] + (uCapaRocaDef > 21.5 ? wDef : 0.0)) / max(0.0001, totR);
-          texBase = mix(texBase, pizarraF, uHumidoLadera * (1.0 - clamp(wNevadaF, 0.0, 1.0)) * 0.82);
+    If(srcU.uPbrActivo.greaterThan(0.5), () => {
+      const varMineral = hS.fbmSuelo(vPosMundo.xy.mul(0.045).add(vec2(vPosMundo.z.mul(0.035), 3.7)));
+      const lumF = dot(texBase, vec3(0.2126, 0.7152, 0.0722));
+      const pizarraF = mix(texBase, vec3(lumF), 0.52).mul(mix(vec3(0.78, 0.84, 0.92), vec3(0.96, 0.97, 0.98), varMineral));
+      const wNevadaF = w5.b.add(uForm.uCapaRocaDef.greaterThan(21.5).select(wDef, float(0.0))).div(totR);
+      texBase.assign(mix(texBase, pizarraF, srcU.uHumidoLadera.mul(float(1.0).sub(clamp(wNevadaF, 0.0, 1.0))).mul(0.82)));
 
-          // Musgo orgánico en las caras superiores de los contrafuertes
-          float nMusgoF = fbmSuelo(q * 0.14 + vec2(6.1, -3.9));
-          float repisaMusgoF = smoothstep(0.48, 0.86, nW.y + (nMusgoF - 0.5) * 0.25) * smoothstep(0.30, 0.72, nMusgoF) * uHumidoLadera * (1.0 - clamp(wNevadaF, 0.0, 1.0));
-          if (repisaMusgoF > 0.02) {
-            vec3 texMusgoF = muestraCapa(9.0, uvY * 1.2, dxY, dyY, uRuptura) * vec3(0.74, 0.86, 0.64);
-            texBase = mix(texBase, texMusgoF, repisaMusgoF * 0.68);
-            tRoughPbr = mix(tRoughPbr, 0.90, repisaMusgoF * 0.55);
-          }
-          if (wNevadaF > 0.02) {
-            float nNieveF = (ruidoSuelo(q * 0.35 + 1.9) - 0.5) * 0.22;
-            float repisaNieveF = smoothstep(0.42, 0.80, nW.y + nNieveF) * clamp(wNevadaF, 0.0, 1.0);
-            texBase = mix(texBase, vec3(0.90, 0.94, 0.98), repisaNieveF * 0.68);
-            tRoughPbr = mix(tRoughPbr, 0.68, repisaNieveF * 0.45);
-          }
-        }
+      const nMusgoF = hS.fbmSuelo(q.mul(0.14).add(vec2(6.1, -3.9)));
+      const repisaMusgoF = smoothstep(0.48, 0.86, nW.y.add(nMusgoF.sub(0.5).mul(0.25)))
+        .mul(smoothstep(0.30, 0.72, nMusgoF)).mul(srcU.uHumidoLadera).mul(float(1.0).sub(clamp(wNevadaF, 0.0, 1.0)));
+      If(repisaMusgoF.greaterThan(0.02), () => {
+        const texMusgoF = hS.muestraCapa(float(9.0), uvY.mul(1.2), dxY, dyY, srcU.uRuptura).mul(vec3(0.74, 0.86, 0.64));
+        texBase.assign(mix(texBase, texMusgoF, repisaMusgoF.mul(0.68)));
+        tRoughPbr.assign(mix(tRoughPbr, 0.90, repisaMusgoF.mul(0.55)));
+      });
+      If(wNevadaF.greaterThan(0.02), () => {
+        const nNieveF = hS.ruidoSuelo(q.mul(0.35).add(1.9)).sub(0.5).mul(0.22);
+        const repisaNieveF = smoothstep(0.42, 0.80, nW.y.add(nNieveF)).mul(clamp(wNevadaF, 0.0, 1.0));
+        texBase.assign(mix(texBase, vec3(0.90, 0.94, 0.98), repisaNieveF.mul(0.68)));
+        tRoughPbr.assign(mix(tRoughPbr, 0.68, repisaNieveF.mul(0.45)));
+      });
+    });
 
-        // Carácter geológico según el tipo de formación elegido
-        if (uEstiloFormacion > 1.5 && uEstiloFormacion < 2.5) {
-          // Basalto columnar: prismas oscuros gris-pizarra con rugosidad más compacta
-          float lumB = dot(texBase, vec3(0.2126, 0.7152, 0.0722));
-          vec3 basalto = mix(texBase, vec3(lumB), 0.55) * vec3(0.58, 0.60, 0.67);
-          texBase = mix(texBase, basalto, 0.78);
-          tRoughPbr = clamp(tRoughPbr * 0.68, 0.44, 0.74);
-        } else if (uEstiloFormacion > 2.5) {
-          // Roca volcánica / obsidiana: oscura, vítrea y de baja rugosidad con aristas brillantes
-          float lumO = dot(texBase, vec3(0.2126, 0.7152, 0.0722));
-          vec3 obsidiana = mix(texBase, vec3(lumO), 0.70) * vec3(0.32, 0.33, 0.39);
-          texBase = mix(texBase, obsidiana, 0.86);
-          tRoughPbr = clamp(0.18 + (tRoughPbr - 0.5) * 0.22, 0.16, 0.30);
-        }
+    // Carácter geológico: basalto columnar / obsidiana
+    If(uForm.uEstiloFormacion.greaterThan(1.5).and(uForm.uEstiloFormacion.lessThan(2.5)), () => {
+      const lumB = dot(texBase, vec3(0.2126, 0.7152, 0.0722));
+      texBase.assign(mix(texBase, mix(texBase, vec3(lumB), 0.55).mul(vec3(0.58, 0.60, 0.67)), 0.78));
+      tRoughPbr.assign(clamp(tRoughPbr.mul(0.68), 0.44, 0.74));
+    }).ElseIf(uForm.uEstiloFormacion.greaterThan(2.5), () => {
+      const lumO = dot(texBase, vec3(0.2126, 0.7152, 0.0722));
+      texBase.assign(mix(texBase, mix(texBase, vec3(lumO), 0.70).mul(vec3(0.32, 0.33, 0.39)), 0.86));
+      tRoughPbr.assign(clamp(float(0.18).add(tRoughPbr.sub(0.5).mul(0.22)), 0.16, 0.30));
+    });
 
-        diffuseColor.rgb *= mix(vec3(0.52), texBase, 0.28 + 0.72 * uPbrActivo);
+    const col = mix(vec3(0.52), texBase, float(0.28).add(srcU.uPbrActivo.mul(0.72))).toVar();
 
-        if (uPbrActivo > 0.5) {
-          float estrato = 0.84 + 0.24 * smoothstep(-0.38, 0.38, sin(vPosMundo.y * 0.58 + ruidoSuelo(q * 0.032) * 5.2)) + 0.07 * sin(vPosMundo.y * 2.15);
-          if (uEstiloFormacion < 0.5) {
-            // Caliza estratificada: capas horizontales más definidas
-            float capaCaliza = 0.84 + 0.22 * smoothstep(-0.25, 0.25, sin(vPosMundo.y * 1.35 + ruidoSuelo(q * 0.04) * 3.5)) + 0.07 * sin(vPosMundo.y * 3.8);
-            estrato = mix(estrato, capaCaliza, 0.65);
-          } else if (uEstiloFormacion > 1.5 && uEstiloFormacion < 2.5) {
-            // Basalto columnar: grietas verticales en lugar de estratos horizontales
-            float estriaV = 0.92 + 0.10 * sin((vPosMundo.x + vPosMundo.z) * 1.85);
-            estrato = mix(estrato, estriaV, 0.55);
-          }
-          vec2 pMacro = abs(vNormMundo.x) > abs(vNormMundo.z) ? vPosMundo.zy : vPosMundo.xy;
-          float macroOnd = fbmSuelo(pMacro * 0.034 + vec2(vPosMundo.x * 0.016 - vPosMundo.z * 0.016, 2.4));
-          float grietaMacro = fbmSuelo(vec2(pMacro.x * 0.105 + macroOnd * 1.55, pMacro.y * 0.062 - macroOnd * 1.0) + vec2(7.3, -4.1));
-          float cavidadMacro = mix(0.64, 1.20, smoothstep(0.18, 0.82, macroOnd))
-                             * mix(0.68, 1.08, smoothstep(0.12, 0.54, grietaMacro));
-          diffuseColor.rgb *= estrato * cavidadMacro;
-          float aoMicro = (0.87 + 0.17 * ruidoSuelo(q * 0.65 + 4.2)) * mix(1.0, aoTex, 0.72);
-          diffuseColor.rgb *= aoMicro;
-        }
-        if (uRuptura > 0.5) {
-          float mg = ruidoSuelo(q * 0.009 + 11.0) * 0.6 + ruidoSuelo(q * 0.018 - 4.0) * 0.4;
-          diffuseColor.rgb *= mix(vec3(0.90, 0.92, 0.96), vec3(1.05, 1.03, 0.96), mg);
-        }
-        tMojado = rocaMojada(vPosMundo);
-        diffuseColor.rgb *= mix(vec3(1.0), vec3(0.50, 0.53, 0.57), tMojado);
-        if (uSombraNubes > 0.01) {
-          vec2 qn = q * 0.0035 + uTiempo * vec2(0.012, 0.005);
-          float nn = ruidoSuelo(qn) * 0.55 + ruidoSuelo(qn * 2.3 + 5.1) * 0.3 + ruidoSuelo(qn * 5.2 - 2.7) * 0.15;
-          diffuseColor.rgb *= mix(1.0, 0.6, smoothstep(0.5, 0.66, nn) * uSombraNubes);
-        }
-        // Nubes volumétricas: la sombra real de las nubes del cielo (proyectada desde el sol)
-        if (uNubesAW > 0.5) diffuseColor.rgb *= 1.0 - 0.62 * cloudShadow(vPosMundo);
-      }`)
-      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-      roughnessFactor = mix(uEstiloFormacion > 2.5 ? 0.26 : 0.92, tRoughPbr, uPbrActivo) * (1.0 - 0.45 * tMojado);`)
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-      #ifdef DETALLE_ROCA
-      if (uPbrActivo > 0.5) {
-        float escNorm = uEstiloFormacion > 2.5 ? 0.68 : 1.62;
-        vec3 pert = tNormPert * escNorm;
-        vec3 nW = normalize(vNormMundo);
-        float pr = smoothstep(0.14, 0.56, 1.0 - abs(nW.y));
-        if (pr > 0.01) {
-          bool ejeX = abs(nW.x) > abs(nW.z);
-          vec2 pq = (ejeX ? vPosMundo.zy : vPosMundo.xy) * 0.85;
-          vec2 dn = pendienteRuido(pq) + 1.35 * pendienteRuido(pq * 2.7 + 3.1), dm = pendienteRuido(pq * 0.26 + vec2(4.1, -2.3));
-          vec3 T = ejeX ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0), B = vec3(0.0, 1.0, 0.0);
-          float fMicro = uEstiloFormacion > 2.5 ? 0.20 : 0.48;
-          float fMacro = uEstiloFormacion > 2.5 ? 0.10 : 0.26;
-          pert += ((T * dn.x + B * dn.y) * fMicro + (T * dm.x + B * dm.y) * fMacro) * pr;
-        }
-        normal = normalize(normal - mat3(viewMatrix) * pert);
-      }
-      #endif`)
-      .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>
-      #ifdef DETALLE_ROCA
-      {
-        // Suelo mínimo de luz ambiental/IBL en caras en sombra del acantilado conservando el relieve del normalMap
-        vec3 nPertW = normalize((vec4(geometryNormal, 0.0) * viewMatrix).xyz);
-        float relieveSky = clamp(0.56 + 0.44 * (nPertW.y * 0.68 + 0.32), 0.36, 1.12);
-        float relieveFacet = 0.86 + 0.24 * clamp(dot(nPertW, normalize(vec3(0.45, 0.75, -0.48))) * 0.5 + 0.5, 0.0, 1.0);
-        float facRelieve = relieveSky * relieveFacet;
-        vec3 cieloRef = vec3(0.24, 0.28, 0.34);
-        #if ( NUM_HEMI_LIGHTS > 0 )
-          cieloRef = max(hemisphereLights[ 0 ].skyColor * 0.55 + hemisphereLights[ 0 ].groundColor * 0.45, vec3(0.05));
-        #endif
-        float luzDirL = dot(reflectedLight.directDiffuse, vec3(0.299, 0.587, 0.114));
-        float enSombra = 1.0 - smoothstep(0.02, 0.32, luzDirL);
-        vec3 pisoAmb = cieloRef * (0.50 * facRelieve);
-        irradiance = max(irradiance, pisoAmb * (0.65 + 0.35 * enSombra));
-        iblIrradiance = max(iblIrradiance, pisoAmb * (0.40 + 0.34 * enSombra));
-      }
-      #endif`)
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-      #ifdef DETALLE_ROCA
-      if (uReboteActivo > 0.5) {
-        vec3 nW = normalize(vNormMundo);
-        vec3 nPertReb = normalize((vec4(normal, 0.0) * viewMatrix).xyz);
-        float relReb = clamp(0.62 + 0.48 * (nPertReb.y * 0.55 + 0.45), 0.45, 1.15);
-        float contra = clamp(-dot(nPertReb, normalize(uDirSol)), 0.0, 1.0) * smoothstep(0.2, 0.7, 1.0 - abs(nW.y));
-        totalEmissiveRadiance += diffuseColor.rgb * uRebote * relReb * (0.20 * smoothstep(0.32, 0.78, 1.0 - abs(nW.y)) + contra * 0.62);
-      }
-      #endif`)
-      .replace('#include <fog_fragment>', `#include <fog_fragment>
-      {
-        if (uNeblinaCalida > 0.001) {
-          float dCamB = length(cameraPosition - vPosMundo);
-          float fDistB = smoothstep(32.0, 140.0, dCamB);
-          float altRelB = smoothstep(5.0, 42.0, vPosMundo.y - uBaseAltura);
-          #ifdef USE_FOG
-            vec3 colAtm = mix(fogColor, uColorBrumaCalida, 0.32);
-          #else
-            vec3 colAtm = uColorBrumaCalida;
-          #endif
-          float brumaC = clamp((fDistB * 0.24 + fDistB * altRelB * 0.22) * uNeblinaCalida, 0.0, 0.42);
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, colAtm, brumaC);
-          // Fusión gradual de contrafuertes y montañas lejanas con el horizonte brumoso del cielo/skybox
-          float fLejosH = smoothstep(72.0, 310.0, dCamB);
-          float altHorizH = smoothstep(3.0, 52.0, vPosMundo.y - uBaseAltura);
-          float brumaHorizH = clamp(pow(fLejosH, 1.15) * (0.42 + 0.36 * altHorizH) * smoothstep(0.0, 0.38, uNeblinaCalida) * (0.62 + 0.38 * uNeblinaCalida), 0.0, 0.78);
-          #ifdef USE_FOG
-            vec3 colHorizH = mix(uColorBrumaCalida, fogColor, 0.84);
-          #else
-            vec3 colHorizH = uColorBrumaCalida;
-          #endif
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, colHorizH, brumaHorizH);
-        }
-      }`);
-  };
-  m.customProgramCacheKey = () => 'formacion-acantilado-pbr-11-' + estId;
+    If(srcU.uPbrActivo.greaterThan(0.5), () => {
+      const estrato = float(0.84)
+        .add(smoothstep(-0.38, 0.38, sin(vPosMundo.y.mul(0.58).add(hS.ruidoSuelo(q.mul(0.032)).mul(5.2)))).mul(0.24))
+        .add(sin(vPosMundo.y.mul(2.15)).mul(0.07)).toVar();
+      If(uForm.uEstiloFormacion.lessThan(0.5), () => {
+        const capaCaliza = float(0.84)
+          .add(smoothstep(-0.25, 0.25, sin(vPosMundo.y.mul(1.35).add(hS.ruidoSuelo(q.mul(0.04)).mul(3.5)))).mul(0.22))
+          .add(sin(vPosMundo.y.mul(3.8)).mul(0.07));
+        estrato.assign(mix(estrato, capaCaliza, 0.65));
+      }).ElseIf(uForm.uEstiloFormacion.greaterThan(1.5).and(uForm.uEstiloFormacion.lessThan(2.5)), () => {
+        estrato.assign(mix(estrato, float(0.92).add(sin(vPosMundo.x.add(vPosMundo.z).mul(1.85)).mul(0.10)), 0.55));
+      });
+      const pMacro = abs(vNormMundo.x).greaterThan(abs(vNormMundo.z)).select(vPosMundo.zy, vPosMundo.xy);
+      const macroOnd = hS.fbmSuelo(pMacro.mul(0.034).add(vec2(vPosMundo.x.sub(vPosMundo.z).mul(0.016), 2.4)));
+      const grietaMacro = hS.fbmSuelo(vec2(pMacro.x.mul(0.105).add(macroOnd.mul(1.55)), pMacro.y.mul(0.062).sub(macroOnd)).add(vec2(7.3, -4.1)));
+      const cavidadMacro = mix(0.64, 1.20, smoothstep(0.18, 0.82, macroOnd))
+        .mul(mix(0.68, 1.08, smoothstep(0.12, 0.54, grietaMacro)));
+      col.mulAssign(estrato.mul(cavidadMacro));
+      col.mulAssign(float(0.87).add(hS.ruidoSuelo(q.mul(0.65).add(4.2)).mul(0.17)).mul(mix(1.0, aoTex, 0.72)));
+    });
+    If(srcU.uRuptura.greaterThan(0.5), () => {
+      const mg = hS.ruidoSuelo(q.mul(0.009).add(11.0)).mul(0.6).add(hS.ruidoSuelo(q.mul(0.018).sub(4.0)).mul(0.4));
+      col.mulAssign(mix(vec3(0.90, 0.92, 0.96), vec3(1.05, 1.03, 0.96), mg));
+    });
+
+    const tMojado = rocaMojada(vPosMundo);
+    col.mulAssign(mix(vec3(1.0), vec3(0.50, 0.53, 0.57), tMojado));
+    If(srcU.uSombraNubes.greaterThan(0.01), () => {
+      const qn = q.mul(0.0035).add(vec2(srcU.uTiempo.mul(0.012), srcU.uTiempo.mul(0.005)));
+      const nn = hS.ruidoSuelo(qn).mul(0.55)
+        .add(hS.ruidoSuelo(qn.mul(2.3).add(5.1)).mul(0.3))
+        .add(hS.ruidoSuelo(qn.mul(5.2).sub(2.7)).mul(0.15));
+      col.mulAssign(mix(1.0, 0.6, smoothstep(0.5, 0.66, nn).mul(srcU.uSombraNubes)));
+    });
+    If(srcU.uNubesAW.greaterThan(0.5), () => {
+      col.mulAssign(float(1.0).sub(cloudShadowTSL(srcU, vPosMundo).mul(0.62)));
+    });
+
+    const roughOut = mix(uForm.uEstiloFormacion.greaterThan(2.5).select(float(0.26), float(0.92)), tRoughPbr, srcU.uPbrActivo)
+      .mul(float(1.0).sub(tMojado.mul(0.45)));
+    return TerrenoOutTSL(col, tNormPert, nW, roughOut, tMojado);
+  })();
+
+  m.colorNode = resF.get('col');
+  m.roughnessNode = resF.get('rough');
+  m.normalNode = Fn(() => {
+    const pert = vec3(0.0).toVar();
+    If(srcU.uPbrActivo.greaterThan(0.5), () => {
+      const escNorm = uForm.uEstiloFormacion.greaterThan(2.5).select(float(0.68), float(1.62));
+      pert.assign(resF.get('nPert').mul(escNorm));
+      const nW = resF.get('nTri');
+      const pr = smoothstep(0.14, 0.56, float(1.0).sub(abs(nW.y)));
+      If(pr.greaterThan(0.01), () => {
+        const ejeX = abs(nW.x).greaterThan(abs(nW.z));
+        const pq = ejeX.select(vPosMundo.zy, vPosMundo.xy).mul(0.85);
+        const dn = hS.pendienteRuido(pq).add(hS.pendienteRuido(pq.mul(2.7).add(3.1)).mul(1.35));
+        const dm = hS.pendienteRuido(pq.mul(0.26).add(vec2(4.1, -2.3)));
+        const T = ejeX.select(vec3(0.0, 0.0, 1.0), vec3(1.0, 0.0, 0.0));
+        const B = vec3(0.0, 1.0, 0.0);
+        const fMicro = uForm.uEstiloFormacion.greaterThan(2.5).select(float(0.20), float(0.48));
+        const fMacro = uForm.uEstiloFormacion.greaterThan(2.5).select(float(0.10), float(0.26));
+        pert.addAssign(T.mul(dn.x).add(B.mul(dn.y)).mul(fMicro).add(T.mul(dm.x).add(B.mul(dm.y)).mul(fMacro)).mul(pr));
+      });
+    });
+    return normalize(normalViewGeometry.sub(cameraViewMatrix.toMat3().mul(pert)));
+  })();
+
+  m.emissiveNode = Fn(() => {
+    const nW = resF.get('nTri');
+    const relieveSky = clamp(float(0.56).add(nW.y.mul(0.68).add(0.32).mul(0.44)), 0.36, 1.12);
+    const em = vec3(0.055, 0.064, 0.078).mul(relieveSky).toVar();
+    If(srcU.uReboteActivo.greaterThan(0.5), () => {
+      const pendiente = float(1.0).sub(abs(nW.y));
+      const relReb = clamp(float(0.62).add(nW.y.mul(0.55).add(0.45).mul(0.48)), 0.45, 1.15);
+      const contra = clamp(dot(nW, normalize(srcU.uDirSol)).negate(), 0.0, 1.0).mul(smoothstep(0.2, 0.7, pendiente));
+      em.addAssign(resF.get('col').mul(srcU.uRebote).mul(relReb).mul(smoothstep(0.32, 0.78, pendiente).mul(0.20).add(contra.mul(0.62))));
+    });
+    return em;
+  })();
+
+  m.outputNode = Fn(() => {
+    const outCol = output.rgb.toVar();
+    If(srcU.uNeblinaCalida.greaterThan(0.001), () => {
+      const dCamB = length(cameraPosition.sub(vPosMundo));
+      const fDistB = smoothstep(32.0, 140.0, dCamB);
+      const altRelB = smoothstep(5.0, 42.0, vPosMundo.y.sub(srcU.uBaseAltura));
+      const brumaC = clamp(fDistB.mul(0.24).add(fDistB.mul(altRelB).mul(0.22)).mul(srcU.uNeblinaCalida), 0.0, 0.42);
+      outCol.assign(mix(outCol, srcU.uColorBrumaCalida, brumaC));
+      const fLejosH = smoothstep(72.0, 310.0, dCamB);
+      const altHorizH = smoothstep(3.0, 52.0, vPosMundo.y.sub(srcU.uBaseAltura));
+      const brumaHorizH = clamp(
+        pow(fLejosH, 1.15).mul(float(0.42).add(altHorizH.mul(0.36)))
+          .mul(smoothstep(0.0, 0.38, srcU.uNeblinaCalida))
+          .mul(float(0.62).add(srcU.uNeblinaCalida.mul(0.38))),
+        0.0, 0.78
+      );
+      outCol.assign(mix(outCol, srcU.uColorBrumaCalida, brumaHorizH));
+    });
+    return vec4(outCol, output.a);
+  })();
+
   return m;
 }
 
-// --- Caminos: pesos de cada superficie por vértice (aPesosA/aPesosB, en el orden de Escenario.TIPOS_CAMINO, así la
-// transición entre tramos se interpola bien), aExtra.y = línea blanca, aExtra.z = opacidad (borde difuminado), aExtra.w = ancho en metros
+// --- Caminos: pesos de cada superficie por vértice (aPesosA/aPesosB), aExtra.y = línea blanca, aExtra.z = opacidad, aExtra.w = ancho en metros
 export function materialCamino(suelos) {
-  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.90, alphaHash: true, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+  const m = new THREE.MeshStandardNodeMaterial({
+    vertexColors: true, roughness: 0.90, alphaHash: true,
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
+  });
   const capas = E.TIPOS_CAMINO.map(t => capaCamino(t[0])).concat([0]).slice(0, 8);
-  const u = { uRuido: { value: texturaRuido() }, uCapas: { value: suelos.capas }, uCapasNorm: { value: suelos.normales }, uCapaTipo: { value: capas }, uRuptura: { value: 1 } };
-  m.userData.u = u;
-  m.onBeforeCompile = sh => {
-    Object.assign(sh.uniforms, u);
-    sh.vertexShader = `attribute vec4 aPesosA; attribute vec4 aPesosB; attribute vec4 aExtra; varying vec4 vPa; varying vec4 vPb; varying vec4 vExtra; varying vec2 vUvCam; varying vec3 vPosCam;
-    ` + sh.vertexShader
-      .replace('#include <uv_vertex>', '#include <uv_vertex>\n vPa = aPesosA; vPb = aPesosB; vExtra = aExtra; vUvCam = uv;')
-      .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\n vPosCam = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-    sh.fragmentShader = `varying vec4 vPa; varying vec4 vPb; varying vec4 vExtra; varying vec2 vUvCam; varying vec3 vPosCam;
-      uniform highp float uCapaTipo[8];
-      uniform highp float uRuptura;
-      vec2 cNormPert;
-      float cRoughPbr;
-      float cPesoTierra;
-      float cCharco;
-      ${GLSL_CAPA}
-    ` + sh.fragmentShader
-      .replace('#include <map_fragment>', `
-        cNormPert = vec2(0.0);
-        cRoughPbr = 0.90;
-        cPesoTierra = 0.0;
-        cCharco = 0.0;
-        {
-          highp float pw[8];
-          pw[0] = vPa.x; pw[1] = vPa.y; pw[2] = vPa.z; pw[3] = vPa.w;
-          pw[4] = vPb.x; pw[5] = vPb.y; pw[6] = vPb.z; pw[7] = vPb.w;
-          vec3 acc = vec3(0.0); float accH = 0.0; vec2 accN = vec2(0.0); float accR = 0.0; float accAO = 0.0; float tot = 0.0; float suelto = 0.0, pesoGrava = 0.0;
-          vec2 cdx = dFdx(vUvCam), cdy = dFdy(vUvCam);
-          for (int i = 0; i < 8; i++) {
-            if (pw[i] > 0.01) {
-              float capI = uCapaTipo[i];
-              vec4 ch, np;
-              muestraCompleta(capI, vUvCam, cdx, cdy, uRuptura, true, ch, np);
-              acc += ch.rgb * pw[i];
-              accH += ch.a * pw[i];
-              accN += (np.rg * 2.0 - 1.0) * pw[i];
-              accR += np.b * pw[i];
-              accAO += np.a * pw[i];
-              if (abs(capI - 14.0) < 0.5 || abs(capI - 2.0) < 0.5) cPesoTierra += pw[i];
-              if (capI > 12.5 && capI < 14.5 || abs(capI - 7.0) < 0.5) suelto += pw[i]; // tierra, grava y barro
-              if (abs(capI - 13.0) < 0.5) pesoGrava += pw[i];
-              tot += pw[i];
-            }
-          }
-          vec3 colCam = tot > 0.0 ? acc / tot : vec3(0.5);
-          float hPiedra = tot > 0.0 ? accH / tot : 0.5;
-          cNormPert = tot > 0.0 ? accN / tot : vec2(0.0);
-          cRoughPbr = tot > 0.0 ? clamp(accR / tot, 0.35, 0.98) : 0.90;
-          float aoCam = tot > 0.0 ? clamp(accAO / tot, 0.58, 1.0) : 1.0;
-          cPesoTierra = tot > 0.0 ? clamp(cPesoTierra / tot, 0.0, 1.0) : 0.0;
-          float alfa = vExtra.z;
-
-          // Detalle cercano en caminos de tierra: variación cromática orgánica, huellas/humedad y gravilla fina
-          if (cPesoTierra > 0.02) {
-            vec2 wp = vPosCam.xz;
-            float manchaHum = fbmSuelo(wp * 0.34 + vec2(3.7, -8.1));
-            float rodada = smoothstep(0.10, 0.72, abs(vExtra.x));
-            // Parches de gravilla fina (capa 8 a mayor frecuencia) repartidos con ruido natural
-            float nGrav = fbmSuelo(wp * 0.95 - vec2(5.4, 2.8));
-            float gravMask = smoothstep(0.36, 0.74, nGrav + rodada * 0.22) * cPesoTierra;
-            vec2 uvGrav = vUvCam * 2.15;
-            vec4 chGrav, npGrav;
-            muestraCompleta(8.0, uvGrav, cdx * 2.15, cdy * 2.15, uRuptura, true, chGrav, npGrav);
-            // Granos individuales de piedrecilla clara y tierra húmeda oscura
-            float granoFino = ruidoSuelo(wp * 11.5 + vec2(1.9, -4.3));
-            float piedrecilla = smoothstep(0.70, 0.92, granoFino) * (0.45 + 0.55 * gravMask);
-            vec3 tierraVar = colCam * mix(vec3(0.76, 0.74, 0.72), vec3(1.16, 1.11, 1.04), manchaHum);
-            tierraVar *= mix(1.06, 0.88, rodada * 0.65);
-            tierraVar = mix(tierraVar, chGrav.rgb * vec3(0.92, 0.90, 0.86), gravMask * 0.44);
-            tierraVar = mix(tierraVar, tierraVar * 1.24 + vec3(0.05, 0.048, 0.044), piedrecilla * 0.48 * cPesoTierra);
-            colCam = mix(colCam, tierraVar, cPesoTierra);
-            cNormPert = mix(cNormPert, cNormPert * 1.35 + (npGrav.rg * 2.0 - 1.0) * (0.45 + 0.55 * gravMask), cPesoTierra);
-            cRoughPbr = mix(cRoughPbr, mix(0.95, 0.78, gravMask * 0.6 + piedrecilla * 0.4), cPesoTierra);
-            aoCam = mix(aoCam, aoCam * mix(0.84, 1.06, chGrav.a * 0.55 + granoFino * 0.45), cPesoTierra);
-          }
-
-          // Piedra colocada: tono distinto por zonas, para que la foto no se note repetida
-          if (vExtra.x >= 0.0 && suelto < 0.5) colCam *= mix(vec3(0.82, 0.83, 0.84), vec3(1.15, 1.12, 1.06), fbmSuelo(vPosCam.xz * 0.21 + 6.3)) * mix(1.06, 0.88, smoothstep(0.35, 0.95, vExtra.x));
-          // Tierra, grava y barro: dos rodadas hundidas, con charcos a trozos, y hierba en medio donde nadie pisa
-          if (vExtra.x >= 0.0 && suelto > 0.02) {
-            vec2 wr = vPosCam.xz;
-            float nR = fbmSuelo(wr * 0.37 + vec2(8.2, 1.7)), nL = fbmSuelo(wr * 0.13 - vec2(3.9, 6.4));
-            float dEje = vExtra.x * vExtra.w * 0.5 + (nR - 0.5) * 0.34, carro = smoothstep(1.9, 2.6, vExtra.w) * suelto; // metros al eje; por una senda estrecha no pasan carros
-            float rod = (1.0 - smoothstep(0.10, 0.34, abs(dEje - max(0.72, vExtra.w * 0.2)))) * carro * smoothstep(0.10, 0.36, nL);
-            colCam *= mix(vec3(1.0), vec3(0.60, 0.57, 0.54), rod);
-            float charco = smoothstep(0.55, 0.9, rod) * smoothstep(0.71, 0.77, ruidoSuelo(wr * 0.55 + vec2(1.3, 9.6)) - hPiedra * 0.06) * (suelto - pesoGrava); // la grava drena
-            colCam *= mix(1.0, 0.48, charco);
-            cRoughPbr = mix(cRoughPbr, 0.12, charco);
-            cNormPert *= 1.0 - charco * 0.92;
-            cCharco = charco;
-            float medio = (1.0 - smoothstep(0.12, 0.42, dEje + (ruidoSuelo(wr * 3.1) - 0.5) * 0.30)) * carro * smoothstep(0.40, 0.58, nL);
-            if (medio > 0.02) {
-              vec3 hierbaMedio = muestraCapa(0.0, wr * 0.25, dFdx(wr) * 0.25, dFdy(wr) * 0.25, 0.0) * vec3(1.45, 1.30, 1.05);
-              colCam = mix(colCam, hierbaMedio, smoothstep(0.25, 0.75, medio + (0.5 - hPiedra) * 0.35) * 0.9);
-            }
-          }
-
-          // Bordes orgánicos e irregulares en caminos naturales (empedrado, adoquín, grava, tierra):
-          // las losas sobresalen con ruido y mapa de altura mientras los huecos ceden a la tierra/gravilla inferior
-          if (vExtra.x >= 0.0 && vExtra.y < 0.01 && uRuptura > 0.5) {
-            float nB = fbmSuelo(vPosCam.xz * 0.72 + vec2(4.1, -7.3));
-            float nF = ruidoSuelo(vPosCam.xz * 2.25 + vec2(-2.9, 6.1));
-            float borde = vExtra.x + (nB - 0.5) * mix(0.36, 0.62, suelto) + (nF - 0.5) * mix(0.14, 0.24, suelto) - (hPiedra - 0.48) * 0.30;
-            float polvo = smoothstep(0.66, 1.06, borde) * 0.52;
-            vec3 tierraBorde = muestraCapa(2.0, vPosCam.xz * 0.25, cdx * 0.5, cdy * 0.5, uRuptura);
-            colCam = mix(colCam, tierraBorde, polvo);
-            float mascaraBorde = 1.0 - smoothstep(0.84, 1.12, borde);
-            alfa *= mascaraBorde;
-          }
-          diffuseColor.rgb *= colCam * mix(1.0, aoCam, 0.65);
-          diffuseColor.a *= alfa;
-        }`)
-      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-        roughnessFactor = cRoughPbr;`)
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-        {
-          // Micro-relieve PBR real + grano fino de gravilla a ras de suelo (especialmente visible en modo Paseo)
-          float escCam = mix(1.22, 1.85, cPesoTierra);
-          vec3 pertW = vec3(cNormPert.x, 0.0, cNormPert.y) * escCam;
-          if (cPesoTierra > 0.02) {
-            vec2 gp = vPosCam.xz * 5.8;
-            vec2 dG = pendienteRuido(gp) * 0.62 + pendienteRuido(gp * 2.6 + vec2(4.3, -2.1)) * 0.988;
-            pertW += vec3(dG.x, 0.0, dG.y) * 0.42 * cPesoTierra * (1.0 - cCharco);
-          }
-          normal = normalize(normal - mat3(viewMatrix) * pertW);
-        }`)
-      .replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.86), clamp(vExtra.y, 0.0, 1.0));');
+  const u = {
+    uRuido: texture(texturaRuido()),
+    uCapas: texture(suelos.capas),
+    uCapasNorm: texture(suelos.normales),
+    uCapaTipo: uniformArrayCompat(capas),
+    uRuptura: uniform(1)
   };
-  m.customProgramCacheKey = () => 'camino-capas-9';
+  m.userData.u = u;
+  m.userData.tslTipo = 'camino';
+
+  const hS = crearHelpersSuelo(u.uCapas, u.uCapasNorm, u.uRuido);
+  const vPa = varying(attribute('aPesosA', 'vec4'), 'vCamPa');
+  const vPb = varying(attribute('aPesosB', 'vec4'), 'vCamPb');
+  const vExtra = varying(attribute('aExtra', 'vec4'), 'vCamExtra');
+  const vPosCam = varying(positionWorld, 'vPosCam');
+  const vUvCam = varying(positionWorld.xz.div(4.0), 'vUvCam');
+
+  const resC = Fn(() => {
+    const pw = array([vPa.x, vPa.y, vPa.z, vPa.w, vPb.x, vPb.y, vPb.z, vPb.w]);
+    const acc = vec3(0.0).toVar();
+    const accH = float(0.0).toVar();
+    const accN = vec2(0.0).toVar();
+    const accR = float(0.0).toVar();
+    const accAO = float(0.0).toVar();
+    const tot = float(0.0).toVar();
+    const suelto = float(0.0).toVar();
+    const pesoGrava = float(0.0).toVar();
+    const pesoTierra = float(0.0).toVar();
+    const cdx = dFdx(vUvCam), cdy = dFdy(vUvCam);
+
+    Loop({ start: 0, end: 8, type: 'int', condition: '<' }, ({ i }) => {
+      const pI = pw.element(i);
+      If(pI.greaterThan(0.01), () => {
+        const capI = u.uCapaTipo.element(i);
+        const res = hS.muestraCompleta(capI, vUvCam, cdx, cdy, u.uRuptura, float(1.0));
+        const ch = res.get('ch'), np = res.get('np');
+        acc.addAssign(ch.rgb.mul(pI));
+        accH.addAssign(ch.a.mul(pI));
+        accN.addAssign(np.rg.mul(2.0).sub(1.0).mul(pI));
+        accR.addAssign(np.b.mul(pI));
+        accAO.addAssign(np.a.mul(pI));
+        If(abs(capI.sub(14.0)).lessThan(0.5).or(abs(capI.sub(2.0)).lessThan(0.5)), () => { pesoTierra.addAssign(pI); });
+        If(capI.greaterThan(12.5).and(capI.lessThan(14.5)).or(abs(capI.sub(7.0)).lessThan(0.5)), () => { suelto.addAssign(pI); });
+        If(abs(capI.sub(13.0)).lessThan(0.5), () => { pesoGrava.addAssign(pI); });
+        tot.addAssign(pI);
+      });
+    });
+
+    const colCam = tot.greaterThan(0.0).select(acc.div(max(tot, 1e-6)), vec3(0.5)).toVar();
+    const hPiedra = tot.greaterThan(0.0).select(accH.div(max(tot, 1e-6)), float(0.5));
+    const cNormPert = tot.greaterThan(0.0).select(accN.div(max(tot, 1e-6)), vec2(0.0)).toVar();
+    const cRoughPbr = tot.greaterThan(0.0).select(clamp(accR.div(max(tot, 1e-6)), 0.35, 0.98), float(0.90)).toVar();
+    const aoCam = tot.greaterThan(0.0).select(clamp(accAO.div(max(tot, 1e-6)), 0.58, 1.0), float(1.0)).toVar();
+    const cPesoTierra = tot.greaterThan(0.0).select(clamp(pesoTierra.div(max(tot, 1e-6)), 0.0, 1.0), float(0.0));
+    const cCharco = float(0.0).toVar();
+    const alfa = vExtra.z.toVar();
+
+    // Detalle cercano en caminos de tierra
+    If(cPesoTierra.greaterThan(0.02), () => {
+      const wp = vPosCam.xz;
+      const manchaHum = hS.fbmSuelo(wp.mul(0.34).add(vec2(3.7, -8.1)));
+      const rodada = smoothstep(0.10, 0.72, abs(vExtra.x));
+      const nGrav = hS.fbmSuelo(wp.mul(0.95).sub(vec2(5.4, 2.8)));
+      const gravMask = smoothstep(0.36, 0.74, nGrav.add(rodada.mul(0.22))).mul(cPesoTierra);
+      const resG = hS.muestraCompleta(float(8.0), vUvCam.mul(2.15), cdx.mul(2.15), cdy.mul(2.15), u.uRuptura, float(1.0));
+      const chGrav = resG.get('ch'), npGrav = resG.get('np');
+      const granoFino = hS.ruidoSuelo(wp.mul(11.5).add(vec2(1.9, -4.3)));
+      const piedrecilla = smoothstep(0.70, 0.92, granoFino).mul(float(0.45).add(gravMask.mul(0.55)));
+      const tierraVar = colCam.mul(mix(vec3(0.76, 0.74, 0.72), vec3(1.16, 1.11, 1.04), manchaHum))
+        .mul(mix(1.06, 0.88, rodada.mul(0.65))).toVar();
+      tierraVar.assign(mix(tierraVar, chGrav.rgb.mul(vec3(0.92, 0.90, 0.86)), gravMask.mul(0.44)));
+      tierraVar.assign(mix(tierraVar, tierraVar.mul(1.24).add(vec3(0.05, 0.048, 0.044)), piedrecilla.mul(0.48).mul(cPesoTierra)));
+      colCam.assign(mix(colCam, tierraVar, cPesoTierra));
+      cNormPert.assign(mix(cNormPert, cNormPert.mul(1.35).add(npGrav.rg.mul(2.0).sub(1.0).mul(float(0.45).add(gravMask.mul(0.55)))), cPesoTierra));
+      cRoughPbr.assign(mix(cRoughPbr, mix(0.95, 0.78, gravMask.mul(0.6).add(piedrecilla.mul(0.4))), cPesoTierra));
+      aoCam.assign(mix(aoCam, aoCam.mul(mix(0.84, 1.06, chGrav.a.mul(0.55).add(granoFino.mul(0.45)))), cPesoTierra));
+    });
+
+    // Piedra colocada: variación por zona
+    If(vExtra.x.greaterThanEqual(0.0).and(suelto.lessThan(0.5)), () => {
+      colCam.mulAssign(
+        mix(vec3(0.82, 0.83, 0.84), vec3(1.15, 1.12, 1.06), hS.fbmSuelo(vPosCam.xz.mul(0.21).add(6.3)))
+          .mul(mix(1.06, 0.88, smoothstep(0.35, 0.95, vExtra.x)))
+      );
+    });
+
+    // Tierra, grava y barro: rodadas, charcos y hierba central
+    If(vExtra.x.greaterThanEqual(0.0).and(suelto.greaterThan(0.02)), () => {
+      const wr = vPosCam.xz;
+      const nR = hS.fbmSuelo(wr.mul(0.37).add(vec2(8.2, 1.7)));
+      const nL = hS.fbmSuelo(wr.mul(0.13).sub(vec2(3.9, 6.4)));
+      const dEje = vExtra.x.mul(vExtra.w).mul(0.5).add(nR.sub(0.5).mul(0.34));
+      const carro = smoothstep(1.9, 2.6, vExtra.w).mul(suelto);
+      const rod = float(1.0).sub(smoothstep(0.10, 0.34, abs(dEje.sub(max(0.72, vExtra.w.mul(0.2))))))
+        .mul(carro).mul(smoothstep(0.10, 0.36, nL));
+      colCam.mulAssign(mix(vec3(1.0), vec3(0.60, 0.57, 0.54), rod));
+      const charco = smoothstep(0.55, 0.9, rod)
+        .mul(smoothstep(0.71, 0.77, hS.ruidoSuelo(wr.mul(0.55).add(vec2(1.3, 9.6))).sub(hPiedra.mul(0.06))))
+        .mul(max(0.0, suelto.sub(pesoGrava)));
+      colCam.mulAssign(mix(1.0, 0.48, charco));
+      cRoughPbr.assign(mix(cRoughPbr, 0.12, charco));
+      cNormPert.mulAssign(float(1.0).sub(charco.mul(0.92)));
+      cCharco.assign(charco);
+      const medio = float(1.0).sub(smoothstep(0.12, 0.42, dEje.add(hS.ruidoSuelo(wr.mul(3.1)).sub(0.5).mul(0.30))))
+        .mul(carro).mul(smoothstep(0.40, 0.58, nL));
+      If(medio.greaterThan(0.02), () => {
+        const hierbaMedio = hS.muestraCapa(float(0.0), wr.mul(0.25), dFdx(wr).mul(0.25), dFdy(wr).mul(0.25), float(0.0)).mul(vec3(1.45, 1.30, 1.05));
+        colCam.assign(mix(colCam, hierbaMedio, smoothstep(0.25, 0.75, medio.add(float(0.5).sub(hPiedra).mul(0.35))).mul(0.9)));
+      });
+    });
+
+    // Bordes orgánicos e irregulares
+    If(vExtra.x.greaterThanEqual(0.0).and(vExtra.y.lessThan(0.01)).and(u.uRuptura.greaterThan(0.5)), () => {
+      const nB = hS.fbmSuelo(vPosCam.xz.mul(0.72).add(vec2(4.1, -7.3)));
+      const nF = hS.ruidoSuelo(vPosCam.xz.mul(2.25).add(vec2(-2.9, 6.1)));
+      const borde = vExtra.x
+        .add(nB.sub(0.5).mul(mix(0.36, 0.62, suelto)))
+        .add(nF.sub(0.5).mul(mix(0.14, 0.24, suelto)))
+        .sub(hPiedra.sub(0.48).mul(0.30));
+      const polvo = smoothstep(0.66, 1.06, borde).mul(0.52);
+      const tierraBorde = hS.muestraCapa(float(2.0), vPosCam.xz.mul(0.25), cdx.mul(0.5), cdy.mul(0.5), u.uRuptura);
+      colCam.assign(mix(colCam, tierraBorde, polvo));
+      alfa.mulAssign(float(1.0).sub(smoothstep(0.84, 1.12, borde)));
+    });
+
+    colCam.mulAssign(mix(1.0, aoCam, 0.65));
+    colCam.assign(mix(colCam, vec3(0.86), clamp(vExtra.y, 0.0, 1.0)));
+    return CaminoOutTSL(colCam, alfa, cNormPert, cRoughPbr, cPesoTierra, cCharco);
+  })();
+
+  m.colorNode = resC.get('col');
+  m.opacityNode = resC.get('alfa');
+  m.roughnessNode = resC.get('rough');
+  m.normalNode = Fn(() => {
+    const cPT = resC.get('pesoTierra');
+    const cCh = resC.get('charco');
+    const escCam = mix(1.22, 1.85, cPT);
+    const nP = resC.get('nPert');
+    const pertW = vec3(nP.x, 0.0, nP.y).mul(escCam).toVar();
+    If(cPT.greaterThan(0.02), () => {
+      const gp = vPosCam.xz.mul(5.8);
+      const dG = hS.pendienteRuido(gp).mul(0.62).add(hS.pendienteRuido(gp.mul(2.6).add(vec2(4.3, -2.1))).mul(0.988));
+      pertW.addAssign(vec3(dG.x, 0.0, dG.y).mul(0.42).mul(cPT).mul(float(1.0).sub(cCh)));
+    });
+    return normalize(normalViewGeometry.sub(cameraViewMatrix.toMat3().mul(pertW)));
+  })();
+
   return m;
 }
 export const escalaCamino = tipo => (CAPA_CAMINO[tipo] || CAPA_CAMINO.tierra)[1];

@@ -5,7 +5,9 @@
 //   2) Cabañas artesanales de madera procedurales mediante CasaMaderaLib (madera_cabana, madera_piedra, madera_taller, madera_choza, madera_rota).
 //   3) Casas arquitectónicas de piedra y tejado (piedra_aldeana, piedra_senorial, piedra_torre, piedra_enana) con
 //      texturas fotográficas reales de assets/texturas/, cimiento subterráneo, aleros, ventanas cálidas y detalles.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { Fn, vec3, uniform, materialColor, dot, max, min, float, smoothstep, mix } from 'three/tsl';
+import { convertirANodeMaterial } from './tsl-ayuda.js';
 
 const rutaMundos = r => (typeof r === 'string' && r && !/^([a-z][a-z0-9+.-]*:|\/)/i.test(r) ? (globalThis.MUNDOS_BASE || '') : '') + r;
 
@@ -160,21 +162,17 @@ function aplicarCambioVariante(mat, cambio, claveVar) {
   const L = window.CasasGLBLib;
   if (!cambio) return mat;
   if (cambio.soloTinte && cambio.encalado) {
-    const m = mat.clone();
+    const m = convertirANodeMaterial(mat.clone(), THREE.MeshStandardNodeMaterial);
     const ti = cambio.tinte || [1, 1, 1];
-    const u = { uTinteCal: { value: new THREE.Color(ti[0], ti[1], ti[2]) } };
-    m.onBeforeCompile = sh => {
-      sh.uniforms.uTinteCal = u.uTinteCal;
-      sh.fragmentShader = 'uniform vec3 uTinteCal;\n' + sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
-        {
-          vec3 cc = diffuseColor.rgb;
-          float l = dot(cc, vec3(0.299, 0.587, 0.114));
-          float sat = max(cc.r, max(cc.g, cc.b)) - min(cc.r, min(cc.g, cc.b));
-          float cal = smoothstep(0.22, 0.5, l) * (1.0 - smoothstep(0.06, 0.18, sat));
-          diffuseColor.rgb = mix(cc, cc * uTinteCal, cal);
-        }`);
-    };
-    m.customProgramCacheKey = () => 'encalado_ind_' + claveVar;
+    const uTinteCal = uniform(new THREE.Color(ti[0], ti[1], ti[2]));
+    m.colorNode = Fn(() => {
+      const cc = materialColor.rgb;
+      const l = dot(cc, vec3(0.299, 0.587, 0.114));
+      const sat = max(cc.r, max(cc.g, cc.b)).sub(min(cc.r, min(cc.g, cc.b)));
+      const cal = smoothstep(0.22, 0.5, l).mul(float(1.0).sub(smoothstep(0.06, 0.18, sat)));
+      return mix(cc, cc.mul(uTinteCal), cal);
+    })();
+    m.userData = Object.assign({}, m.userData, { tslTipo: 'encalado_ind' });
     return m;
   }
   if (cambio.soloTinte) {

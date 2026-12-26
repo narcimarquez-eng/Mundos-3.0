@@ -1,5 +1,11 @@
 // Arquitectura histórica y monumentos PBR: ruinas antiguas, monolitos/estatuas/fuentes y molinos/norias
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, float, vec2, vec3, vec4, uniform, texture, varying, attribute, uv,
+  positionLocal, positionGeometry, positionWorld, normalLocal, normalWorldGeometry, cameraPosition,
+  abs, dot, normalize, reflect, length, exp, pow, sin, cos, max, min, clamp as clampTSL, mix, smoothstep
+} from 'three/tsl';
+import { ruido2TSL, crearGeometriaSpritesInstanciados } from '../tsl-ayuda.js';
 import { crearMaterialPolyHaven } from '../fotorrealismo.js';
 import { MONUMENTOS } from '../esculturas/monumentos-datos.js';
 import { leerEscultura } from '../esculturas/leer.js';
@@ -333,7 +339,9 @@ export function crearRuinaReal(el, ctx) {
 
   // Cortinas fotorrealistas de hiedra y musgo colgante animadas con el viento y sombras de hoja real (1 draw call)
   if (conHiedra && puntosHiedra.length) {
-    const matHiedra = new THREE.MeshStandardMaterial({
+    const tiempoU = ctx && ctx.tiempoAgua ? ctx.tiempoAgua : { value: 0 };
+    const uTiempoHiedra = tiempoU.isNode ? tiempoU : uniform(tiempoU.value || 0).onFrameUpdate(() => tiempoU.value || 0);
+    const matHiedra = new THREE.MeshStandardNodeMaterial({
       color: '#ffffff',
       map: texMusgo.hiedra,
       normalMap: texMusgo.hiedraN,
@@ -343,31 +351,17 @@ export function crearRuinaReal(el, ctx) {
       metalness: 0.02,
       side: THREE.DoubleSide
     });
-    const tiempoU = ctx && ctx.tiempoAgua ? ctx.tiempoAgua : { value: 0 };
-    const aplicarVientoHiedra = sh => {
-      sh.uniforms.uTiempoHiedra = tiempoU;
-      sh.vertexShader = 'uniform float uTiempoHiedra;\n' + sh.vertexShader.replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-         float pesoViento = clamp(-position.y, 0.0, 1.0);
-         transformed.x += sin(uTiempoHiedra * 1.45 + position.y * 3.4) * 0.065 * pesoViento * pesoViento;
-         transformed.z += cos(uTiempoHiedra * 1.15 + position.y * 2.6) * 0.045 * pesoViento * pesoViento;`
-      );
-    };
-    matHiedra.onBeforeCompile = aplicarVientoHiedra;
-    matHiedra.customProgramCacheKey = () => 'hiedra-ruina-pbr-v2';
-
-    const depthHiedra = new THREE.MeshDepthMaterial({
-      depthPacking: THREE.RGBADepthPacking,
-      map: texMusgo.hiedra,
-      alphaTest: 0.38,
-      side: THREE.DoubleSide
-    });
-    depthHiedra.onBeforeCompile = aplicarVientoHiedra;
-    depthHiedra.customProgramCacheKey = () => 'hiedra-ruina-depth-v2';
+    matHiedra.positionNode = Fn(() => {
+      const p = positionLocal.toVar();
+      const pesoViento = clampTSL(positionGeometry.y.negate(), 0.0, 1.0);
+      const pw2 = pesoViento.mul(pesoViento);
+      p.x.addAssign(sin(uTiempoHiedra.mul(1.45).add(positionGeometry.y.mul(3.4))).mul(0.065).mul(pw2));
+      p.z.addAssign(cos(uTiempoHiedra.mul(1.15).add(positionGeometry.y.mul(2.6))).mul(0.045).mul(pw2));
+      return p;
+    })();
+    matHiedra.userData.tslTipo = 'hiedra-ruina';
 
     const imH = new THREE.InstancedMesh(geosVeg.hiedra, matHiedra, puntosHiedra.length);
-    imH.customDepthMaterial = depthHiedra;
     const dum = new THREE.Object3D();
     const colH = new THREE.Color();
     for (let i = 0; i < puntosHiedra.length; i++) {
@@ -558,154 +552,109 @@ export function crearMonolitoReal(el, ctx) {
     tCaustF.colorSpace = THREE.SRGBColorSpace;
 
     const crearMatAguaFuente = (rImp, rBas) => {
-      const m = new THREE.MeshPhysicalMaterial({
+      const m = new THREE.MeshPhysicalNodeMaterial({
         color: '#2a8fa6', roughness: 0.05, metalness: 0.06,
         clearcoat: 1.0, clearcoatRoughness: 0.04,
         transparent: true, opacity: 0.88, depthWrite: false, side: THREE.DoubleSide
       });
-      m.customProgramCacheKey = () => 'fuente-antigua-agua-v2'; // los radios van en uniforms: un solo programa
-      m.onBeforeCompile = sh => {
-        sh.uniforms.uTime = uTiempoF;
-        sh.uniforms.tNorm = { value: tNormF };
-        sh.uniforms.tCaust = { value: tCaustF };
-        sh.uniforms.uImpactR = { value: rImp };
-        sh.uniforms.uBasinR = { value: rBas };
-        sh.vertexShader = sh.vertexShader
-          .replace('#include <common>', '#include <common>\nvarying vec2 vFLoc;\nvarying vec3 vFWld;')
-          .replace('#include <begin_vertex>', '#include <begin_vertex>\nvFLoc = position.xz;\nvFWld = (modelMatrix * vec4(transformed, 1.0)).xyz;');
-        sh.fragmentShader = sh.fragmentShader
-          .replace('#include <common>', '#include <common>\nvarying vec2 vFLoc;\nvarying vec3 vFWld;\nuniform float uTime;\nuniform sampler2D tNorm;\nuniform sampler2D tCaust;\nuniform float uImpactR;\nuniform float uBasinR;')
-          .replace('#include <color_fragment>', `#include <color_fragment>
-            {
-              vec2 p = vFLoc;
-              float r = length(p);
-              float rN = clamp(r / max(0.3, uBasinR), 0.0, 1.0);
-              float wC = sin(r * 15.0 - uTime * 5.0) * exp(-r * 0.55);
-              float rip = 0.0, foam = 0.0;
-              for (int k = 0; k < 4; k++) {
-                float a = float(k) * 1.5707963;
-                vec2 cI = vec2(cos(a), sin(a)) * uImpactR;
-                float d = length(p - cI);
-                rip += sin(d * 24.0 - uTime * 7.6) * exp(-d * 2.1);
-                foam += exp(-pow((d - 0.13 - 0.05 * sin(uTime * 5.0 + float(k))), 2.0) * 26.0);
-                foam += exp(-pow((d - 0.31 - 0.04 * cos(uTime * 4.1 - float(k))), 2.0) * 16.0) * 0.52;
-              }
-              vec2 n1 = texture2D(tNorm, p * 0.45 + vec2(uTime * 0.07, -uTime * 0.05)).rg * 2.0 - 1.0;
-              vec2 n2 = texture2D(tNorm, p * 0.90 + vec2(-uTime * 0.06, uTime * 0.09)).rg * 2.0 - 1.0;
-              vec2 nC = (n1 + n2 * 0.7) * 0.5 + normalize(p + vec2(0.0001)) * (wC * 0.18 + rip * 0.14);
-              vec3 cA = texture2D(tCaust, p * 0.52 + nC * 0.09 + vec2(uTime * 0.045, uTime * 0.03)).rgb;
-              vec3 cB = texture2D(tCaust, p * 0.80 - nC * 0.07 - vec2(uTime * 0.035, -uTime * 0.05)).rgb;
-              float caust = pow(clamp(dot(cA * cB, vec3(0.45, 0.55, 0.45)) * 2.4, 0.0, 1.0), 1.45);
-              vec3 col = mix(vec3(0.07, 0.33, 0.44), vec3(0.38, 0.76, 0.79), smoothstep(0.18, 0.96, rN));
-              col += vec3(0.16, 0.34, 0.36) * caust * (0.65 + 0.35 * (1.0 - rN));
-              col *= 0.94 + 0.18 * dot(nC, vec2(0.65, 0.76));
-              float esp = clamp(foam * 0.78 + exp(-pow(max(0.0, r - 0.48), 2.0) * 14.0) * 0.40 + smoothstep(0.87, 0.99, rN) * 0.32, 0.0, 0.94);
-              col = mix(col, vec3(0.95, 0.98, 1.0), esp);
-              vec3 V = normalize(cameraPosition - vFWld);
-              vec3 N = normalize(vec3(nC.x * 0.28, 1.0, nC.y * 0.28));
-              float fres = 0.06 + 0.94 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.5);
-              col = mix(col, vec3(0.76, 0.90, 0.98), clamp(fres * 0.70 * (1.0 - esp * 0.6), 0.0, 0.80));
-              vec3 L = normalize(vec3(0.45, 0.82, 0.35));
-              col += vec3(1.0, 0.97, 0.90) * pow(max(dot(reflect(-L, N), V), 0.0), 96.0) * 1.35;
-              diffuseColor.rgb = col;
-              diffuseColor.a = clamp(mix(0.86, 0.66, smoothstep(0.55, 0.98, rN)) + esp * 0.28 + fres * 0.16, 0.62, 0.97);
-            }`);
-      };
+      const uTime = uTiempoF.isNode ? uTiempoF : uniform(uTiempoF.value || 0).onFrameUpdate(() => uTiempoF.value || 0);
+      const tNorm = texture(tNormF);
+      const tCaust = texture(tCaustF);
+      const uImpactR = uniform(rImp);
+      const uBasinR = uniform(rBas);
+      const vFLoc = varying(positionLocal.xz, 'vFntAntLoc');
+      const resAgua = Fn(() => {
+        const p = vFLoc;
+        const r = length(p);
+        const rN = clampTSL(r.div(max(0.3, uBasinR)), 0.0, 1.0);
+        const wC = sin(r.mul(15.0).sub(uTime.mul(5.0))).mul(exp(r.mul(-0.55)));
+        const rip = float(0.0).toVar();
+        const foam = float(0.0).toVar();
+        for (let k = 0; k < 4; k++) {
+          const a = k * 1.5707963;
+          const cI = vec2(Math.cos(a), Math.sin(a)).mul(uImpactR);
+          const d = length(p.sub(cI));
+          rip.addAssign(sin(d.mul(24.0).sub(uTime.mul(7.6))).mul(exp(d.mul(-2.1))));
+          const e1 = d.sub(0.13).sub(sin(uTime.mul(5.0).add(k)).mul(0.05));
+          const e2 = d.sub(0.31).sub(cos(uTime.mul(4.1).sub(k)).mul(0.04));
+          foam.addAssign(exp(e1.mul(e1).mul(-26.0)));
+          foam.addAssign(exp(e2.mul(e2).mul(-16.0)).mul(0.52));
+        }
+        const n1 = tNorm.sample(p.mul(0.45).add(vec2(uTime.mul(0.07), uTime.mul(-0.05)))).rg.mul(2.0).sub(1.0);
+        const n2 = tNorm.sample(p.mul(0.90).add(vec2(uTime.mul(-0.06), uTime.mul(0.09)))).rg.mul(2.0).sub(1.0);
+        const nC = n1.add(n2.mul(0.7)).mul(0.5).add(normalize(p.add(vec2(0.0001))).mul(wC.mul(0.18).add(rip.mul(0.14))));
+        const cA = tCaust.sample(p.mul(0.52).add(nC.mul(0.09)).add(vec2(uTime.mul(0.045), uTime.mul(0.03)))).rgb;
+        const cB = tCaust.sample(p.mul(0.80).sub(nC.mul(0.07)).sub(vec2(uTime.mul(0.035), uTime.mul(-0.05)))).rgb;
+        const caust = pow(clampTSL(dot(cA.mul(cB), vec3(0.45, 0.55, 0.45)).mul(2.4), 0.0, 1.0), 1.45);
+        const col = mix(vec3(0.07, 0.33, 0.44), vec3(0.38, 0.76, 0.79), smoothstep(0.18, 0.96, rN)).toVar();
+        col.addAssign(vec3(0.16, 0.34, 0.36).mul(caust).mul(float(0.65).add(float(1.0).sub(rN).mul(0.35))));
+        col.mulAssign(float(0.94).add(dot(nC, vec2(0.65, 0.76)).mul(0.18)));
+        const mr = max(0.0, r.sub(0.48));
+        const esp = clampTSL(foam.mul(0.78).add(exp(mr.mul(mr).mul(-14.0)).mul(0.40)).add(smoothstep(0.87, 0.99, rN).mul(0.32)), 0.0, 0.94);
+        col.assign(mix(col, vec3(0.95, 0.98, 1.0), esp));
+        const V = normalize(cameraPosition.sub(positionWorld));
+        const N = normalize(vec3(nC.x.mul(0.28), 1.0, nC.y.mul(0.28)));
+        const fres = float(0.06).add(pow(float(1.0).sub(clampTSL(dot(N, V), 0.0, 1.0)), 3.5).mul(0.94));
+        col.assign(mix(col, vec3(0.76, 0.90, 0.98), clampTSL(fres.mul(0.70).mul(float(1.0).sub(esp.mul(0.6))), 0.0, 0.80)));
+        const L = normalize(vec3(0.45, 0.82, 0.35));
+        col.addAssign(vec3(1.0, 0.97, 0.90).mul(pow(max(dot(reflect(L.negate(), N), V), 0.0), 96.0)).mul(1.35));
+        const alfa = clampTSL(mix(0.86, 0.66, smoothstep(0.55, 0.98, rN)).add(esp.mul(0.28)).add(fres.mul(0.16)), 0.62, 0.97);
+        return vec4(col, alfa);
+      })();
+      m.colorNode = resAgua.rgb;
+      m.opacityNode = resAgua.a;
+      m.userData.tslTipo = 'fuente-antigua-agua';
       return m;
     };
 
     // Shader translúcido para chorros curvos de agua cayendo: vetas de espuma con scroll rápido, bordes suaves y brillo Fresnel/especular
-    const matChorro = new THREE.ShaderMaterial({
-      uniforms: THREE.UniformsUtils.merge([
-        THREE.UniformsLib.fog,
-        { uTime: uTiempoF }
-      ]),
+    const uTimeCh = uTiempoF.isNode ? uTiempoF : uniform(uTiempoF.value || 0).onFrameUpdate(() => uTiempoF.value || 0);
+    const matChorro = new THREE.MeshBasicNodeMaterial({
       transparent: true,
       depthWrite: false,
       side: THREE.FrontSide,
-      fog: true,
-      vertexShader: /* glsl */`
-        uniform float uTime;
-        varying vec2 vCUv;
-        varying vec3 vWorldPos;
-        varying vec3 vWorldNorm;
-        #include <common>
-        #include <fog_pars_vertex>
-        void main() {
-          vCUv = uv;
-          float ondul = sin(uv.x * 24.0 - uTime * 15.0 + uv.y * 6.2831853) * 0.0035 * smoothstep(0.0, 0.25, uv.x);
-          vec3 transformed = position + normal * ondul;
-          vec4 wp = modelMatrix * vec4(transformed, 1.0);
-          vWorldPos = wp.xyz;
-          vWorldNorm = normalize(mat3(modelMatrix) * normal);
-          vec4 mvPosition = viewMatrix * wp;
-          gl_Position = projectionMatrix * mvPosition;
-          #include <fog_vertex>
-        }`,
-      fragmentShader: /* glsl */`
-        uniform float uTime;
-        varying vec2 vCUv;
-        varying vec3 vWorldPos;
-        varying vec3 vWorldNorm;
-        #include <common>
-        #include <fog_pars_fragment>
-        float hashW(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-        }
-        float noiseW(vec2 p) {
-          vec2 i = floor(p), f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(hashW(i), hashW(i + vec2(1.0, 0.0)), f.x),
-            mix(hashW(i + vec2(0.0, 1.0)), hashW(i + vec2(1.0, 1.0)), f.x),
-            f.y
-          );
-        }
-        void main() {
-          float u = vCUv.x;
-          float ang = vCUv.y * 6.2831853;
-          // Coordenadas periódicas alrededor del chorro para evitar costuras UV
-          vec2 anillo = vec2(cos(ang), sin(ang));
-          float uFlujo = u * (0.85 + 0.35 * u);
-
-          // Scroll vertical rápido de vetas largas de espuma blanca y microburbujas acelerando al caer
-          float v1 = noiseW(vec2(anillo.x * 2.4 + anillo.y * 1.9, uFlujo * 7.5 - uTime * 5.8));
-          float v2 = noiseW(vec2(anillo.y * 4.2 - anillo.x * 2.8, uFlujo * 14.0 - uTime * 9.6));
-          float v3 = noiseW(vec2(anillo.x * 6.5 + anillo.y * 5.2, uFlujo * 22.0 - uTime * 13.8));
-          float vetas = smoothstep(0.36, 0.84, v1 * 0.52 + v2 * 0.33 + v3 * 0.15);
-          float filamentos = smoothstep(0.56, 0.90, v2 * 0.60 + v3 * 0.40);
-          float espumaImpacto = smoothstep(0.60, 0.99, u) * (0.45 + 0.55 * v2);
-
-          // Bordes suaves (baja opacidad en silueta) + Fresnel y brillo especular animado
-          vec3 N = normalize(vWorldNorm);
-          vec3 V = normalize(cameraPosition - vWorldPos);
-          float ndv = clamp(abs(dot(N, V)), 0.0, 1.0);
-          float bordeSuave = smoothstep(0.07, 0.60, ndv);
-          float fres = pow(1.0 - ndv, 2.5) * smoothstep(0.04, 0.36, ndv);
-
-          vec3 Npert = normalize(N + vec3((v2 - 0.5) * 0.32, (v1 - 0.5) * 0.24, (v3 - 0.5) * 0.32));
-          vec3 L = normalize(vec3(0.45, 0.82, 0.35));
-          vec3 H = normalize(L + V);
-          float spec = pow(max(dot(Npert, H), 0.0), 54.0) * (0.85 + 0.45 * filamentos);
-
-          vec3 colAgua = mix(vec3(0.70, 0.88, 0.94), vec3(0.84, 0.95, 0.99), fres * 0.65);
-          float mezclaEspuma = clamp(vetas * 0.64 + filamentos * 0.36 + espumaImpacto * 0.52, 0.0, 1.0);
-          vec3 col = mix(colAgua, vec3(0.97, 0.99, 1.0), mezclaEspuma);
-          col += vec3(1.0, 0.99, 0.95) * (spec * 0.95 + fres * 0.22);
-
-          float extremos = smoothstep(0.0, 0.07, u) * smoothstep(1.0, 0.93, u);
-          float alfaBase = 0.13 + vetas * 0.30 + filamentos * 0.16 + espumaImpacto * 0.16 + fres * 0.14 + spec * 0.22;
-          float alfa = clamp(alfaBase * bordeSuave * extremos, 0.0, 0.70);
-          if (alfa < 0.01) discard;
-
-          gl_FragColor = vec4(col, alfa);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-          #include <fog_fragment>
-        }`
+      fog: true
     });
-    matChorro.uniforms.uTime = uTiempoF;
-    matChorro.customProgramCacheKey = () => 'fuente-antigua-chorro-v3';
+    matChorro.positionNode = Fn(() => {
+      const vCUv = uv();
+      const ondul = sin(vCUv.x.mul(24.0).sub(uTimeCh.mul(15.0)).add(vCUv.y.mul(6.2831853))).mul(0.0035).mul(smoothstep(0.0, 0.25, vCUv.x));
+      return positionLocal.add(normalLocal.mul(ondul));
+    })();
+    const resChorro = Fn(() => {
+      const vCUv = uv();
+      const u = vCUv.x;
+      const ang = vCUv.y.mul(6.2831853);
+      const anillo = vec2(cos(ang), sin(ang));
+      const uFlujo = u.mul(float(0.85).add(u.mul(0.35)));
+      const v1 = ruido2TSL(vec2(anillo.x.mul(2.4).add(anillo.y.mul(1.9)), uFlujo.mul(7.5).sub(uTimeCh.mul(5.8))));
+      const v2 = ruido2TSL(vec2(anillo.y.mul(4.2).sub(anillo.x.mul(2.8)), uFlujo.mul(14.0).sub(uTimeCh.mul(9.6))));
+      const v3 = ruido2TSL(vec2(anillo.x.mul(6.5).add(anillo.y.mul(5.2)), uFlujo.mul(22.0).sub(uTimeCh.mul(13.8))));
+      const vetas = smoothstep(0.36, 0.84, v1.mul(0.52).add(v2.mul(0.33)).add(v3.mul(0.15)));
+      const filamentos = smoothstep(0.56, 0.90, v2.mul(0.60).add(v3.mul(0.40)));
+      const espumaImpacto = smoothstep(0.60, 0.99, u).mul(float(0.45).add(v2.mul(0.55)));
+      const N = normalize(normalWorldGeometry);
+      const V = normalize(cameraPosition.sub(positionWorld));
+      const ndv = clampTSL(abs(dot(N, V)), 0.0, 1.0);
+      const bordeSuave = smoothstep(0.07, 0.60, ndv);
+      const fres = pow(float(1.0).sub(ndv), 2.5).mul(smoothstep(0.04, 0.36, ndv));
+      const Npert = normalize(N.add(vec3(v2.sub(0.5).mul(0.32), v1.sub(0.5).mul(0.24), v3.sub(0.5).mul(0.32))));
+      const L = normalize(vec3(0.45, 0.82, 0.35));
+      const H = normalize(L.add(V));
+      const spec = pow(max(dot(Npert, H), 0.0), 54.0).mul(float(0.85).add(filamentos.mul(0.45)));
+      const colAgua = mix(vec3(0.70, 0.88, 0.94), vec3(0.84, 0.95, 0.99), fres.mul(0.65));
+      const mezclaEspuma = clampTSL(vetas.mul(0.64).add(filamentos.mul(0.36)).add(espumaImpacto.mul(0.52)), 0.0, 1.0);
+      const col = mix(colAgua, vec3(0.97, 0.99, 1.0), mezclaEspuma)
+        .add(vec3(1.0, 0.99, 0.95).mul(spec.mul(0.95).add(fres.mul(0.22))));
+      const extremos = smoothstep(0.0, 0.07, u).mul(smoothstep(1.0, 0.93, u));
+      const alfaBase = float(0.13).add(vetas.mul(0.30)).add(filamentos.mul(0.16)).add(espumaImpacto.mul(0.16)).add(fres.mul(0.14)).add(spec.mul(0.22));
+      const alfa = clampTSL(alfaBase.mul(bordeSuave).mul(extremos), 0.0, 0.70);
+      If(alfa.lessThan(0.01), () => { Discard(); });
+      return vec4(col, alfa);
+    })();
+    matChorro.colorNode = resChorro.rgb;
+    matChorro.opacityNode = resChorro.a;
+    matChorro.uniforms = { uTime: uTimeCh };
+    matChorro.userData.tslTipo = 'fuente-antigua-chorro';
 
     const yAguaMain = yBase + hBorde * 0.80;
     const yAguaMid = yBase + 2.06 * tam;
@@ -799,28 +748,32 @@ export function crearMonolitoReal(el, ctx) {
         tamRel: (esCorona ? 0.85 : esMid ? 0.72 : 1.05) * (0.78 + rnd() * 0.48)
       });
     }
-    const geoG = new THREE.BufferGeometry();
-    geoG.setAttribute('position', new THREE.BufferAttribute(posG, 3));
-    geoG.setAttribute('aEscala', new THREE.BufferAttribute(escG, 1));
-    geoG.setAttribute('aAlfa', new THREE.BufferAttribute(alfG, 1));
-    const matG = new THREE.PointsMaterial({
-      color: '#eef8fc', size: 0.44 * tam, map: texturaSalpicaduraSuave(),
+    const geoG = crearGeometriaSpritesInstanciados(nGotas, [
+      ['aPos', posG, 3],
+      ['aEscala', escG, 1],
+      ['aAlfa', alfG, 1]
+    ]);
+    const aPosG = attribute('aPos', 'vec3');
+    const aEscalaG = attribute('aEscala', 'float');
+    const aAlfaG = attribute('aAlfa', 'float');
+    const vAlfaG = varying(aAlfaG, 'vGotaAlfa');
+    const matG = new THREE.SpriteNodeMaterial({
+      color: '#eef8fc', map: texturaSalpicaduraSuave(),
       transparent: true, opacity: 0.34, depthWrite: false, sizeAttenuation: true
     });
-    matG.customProgramCacheKey = () => 'fuente-salpicadura-suave-v1';
-    matG.onBeforeCompile = sh => {
-      sh.vertexShader = 'attribute float aEscala;\nattribute float aAlfa;\nvarying float vAlfa;\n' + sh.vertexShader
-        .replace('gl_PointSize = size;', 'gl_PointSize = size * aEscala;\n\tvAlfa = aAlfa;');
-      sh.fragmentShader = 'varying float vAlfa;\n' + sh.fragmentShader
-        .replace('#include <map_particle_fragment>', `#include <map_particle_fragment>
-          {
-            vec2 dp = gl_PointCoord - 0.5;
-            float rr = length(dp) * 2.0;
-            float soft = pow(max(0.0, 1.0 - rr), 1.85) * smoothstep(1.0, 0.22, rr);
-            diffuseColor.a *= soft * vAlfa;
-          }`);
-    };
-    ptsAgua = new THREE.Points(geoG, matG);
+    matG.positionNode = aPosG;
+    matG.scaleNode = aEscalaG.mul(0.44 * tam);
+    const tGota = texture(matG.map);
+    matG.opacityNode = Fn(() => {
+      const dp = uv().sub(0.5);
+      const rr = length(dp).mul(2.0);
+      const soft = pow(max(0.0, float(1.0).sub(rr)), 1.85).mul(smoothstep(1.0, 0.22, rr));
+      return tGota.sample(uv()).a.mul(0.34).mul(soft).mul(vAlfaG);
+    })();
+    matG.userData.tslTipo = 'fuente-salpicadura-suave';
+    ptsAgua = new THREE.Sprite(matG);
+    ptsAgua.geometry = geoG;
+    ptsAgua.count = nGotas;
     ptsAgua.frustumCulled = false;
     ptsAgua.renderOrder = 3;
     aguaMeta = { metaG, yTop: yBase + 4.06 * tam, yAguaTop, yAguaMid, yAgua: yAguaMain, uTiempoF };

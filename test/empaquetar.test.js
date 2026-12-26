@@ -17,7 +17,8 @@ test('empaqueta todas las páginas y no deja módulos sueltos ni rutas rotas', a
 
     for (const { p, trozos } of r.paginas) {
       if (p === 'index.html') continue;
-      assert.ok(trozos.length > 0 && trozos.length < 20, `${p}: ${trozos.length} archivos`);
+      // WebGPU + TSL añaden trozos compartidos (motor-webgpu, tsl-ayuda, nodos)
+      assert.ok(trozos.length > 0 && trozos.length <= 24, `${p}: ${trozos.length} archivos`);
       assert.ok(!/cdn\.jsdelivr\.net/.test(leer(p)), `${p} pide código a un CDN`);
     }
     // una sola copia de three: con dos, los instanceof entre motor y pueblos fallarían

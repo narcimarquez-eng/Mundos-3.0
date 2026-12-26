@@ -54,28 +54,33 @@ function geometriaCruz() {
   return g;
 }
 
-function crearMaterial(tex, uTiempo, viento, fade) {
-  const mat = new THREE.MeshStandardMaterial({ map: tex, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.92, metalness: 0 });
-  mat.onBeforeCompile = sh => {
-    sh.uniforms.uTiempo = uTiempo;
-    sh.uniforms.uFade = fade;
-    sh.uniforms.uViento = { value: viento };
-    sh.vertexShader = 'attribute vec4 aRect;\nuniform float uTiempo, uViento;\nvarying float vDistCam;\n' + sh.vertexShader
-      .replace('#include <uv_vertex>', '#include <uv_vertex>\n  vMapUv = aRect.xy + uv * aRect.zw;')
-      .replace('#include <begin_vertex>', `#include <begin_vertex>
-        vec3 oI = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
-        float fI = oI.x * 0.31 + oI.z * 0.17;
-        transformed.x += sin(uTiempo * 1.7 + fI) * 0.05 * uViento * transformed.y * transformed.y;
-        transformed.z += cos(uTiempo * 1.3 + fI) * 0.04 * uViento * transformed.y * transformed.y;`)
-      .replace('#include <project_vertex>', '#include <project_vertex>\n  vDistCam = -mvPosition.z;');
-    // Las caras de atrás no se oscurecen; al final del radio, las tarjetas se deshacen con un tramado
-    sh.fragmentShader = 'uniform vec2 uFade;\nvarying float vDistCam;\n' + sh.fragmentShader
-      .replace('#include <normal_fragment_begin>', THREE.ShaderChunk.normal_fragment_begin.replace('gl_FrontFacing ? 1.0 : - 1.0', '1.0'))
-      .replace('#include <alphatest_fragment>', `#include <alphatest_fragment>
-        float fD = clamp((vDistCam - uFade.x) / max(1.0, uFade.y - uFade.x), 0.0, 1.0);
-        if (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) < fD) discard;`);
-  };
-  mat.customProgramCacheKey = () => 'matorralDesierto';
+function crearMaterial(tex, uTiempoRef, viento, fadeRef) {
+  const tMap = texture(tex);
+  const uTiempo = uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);
+  const uFade = uniform(fadeRef.value.clone()).onFrameUpdate(() => fadeRef.value);
+  const uViento = uniform(viento);
+  const mat = new THREE.MeshStandardNodeMaterial({ alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.92, metalness: 0 });
+  const aRect = attribute('aRect', 'vec4');
+  const vUvAtlas = varying(aRect.xy.add(uv().mul(aRect.zw)), 'vMatDesUv');
+  const vDistCam = varying(positionView.z.negate(), 'vMatDesDist');
+  mat.positionNode = Fn(() => {
+    const oI = origenInstanciaTSL();
+    const fI = oI.x.mul(0.31).add(oI.z.mul(0.17));
+    const y2 = positionGeometry.y.mul(positionGeometry.y).mul(uViento);
+    const dx = sin(uTiempo.mul(1.7).add(fI)).mul(0.05).mul(y2);
+    const dz = cos(uTiempo.mul(1.3).add(fI)).mul(0.04).mul(y2);
+    return positionLocal.add(vec3(dx, 0.0, dz));
+  })();
+  const s = tMap.sample(vUvAtlas);
+  mat.colorNode = s.rgb;
+  mat.opacityNode = Fn(() => {
+    const fD = clamp(vDistCam.sub(uFade.x).div(max(1.0, uFade.y.sub(uFade.x))), 0.0, 1.0);
+    const h = fract(sin(dot(viewportCoordinate.xy, vec2(12.9898, 78.233))).mul(43758.5453));
+    If(h.lessThan(fD), () => { Discard(); });
+    return s.a;
+  })();
+  mat.normalNode = normalSinGiroTSL();
+  mat.userData.tslTipo = 'matorral-desierto';
   return mat;
 }
 

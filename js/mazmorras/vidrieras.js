@@ -1,6 +1,12 @@
 // Vidrieras de las catedrales: el dibujo (se pinta en un lienzo al cargar, sin archivos), el cristal que deja pasar la luz de
 // fuera, el resplandor que lo rodea y las manchas de color que caen al suelo.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, float, vec2, vec3, vec4, uniform, texture, varying, attribute, uv,
+  positionWorld, normalWorldGeometry, positionView,
+  abs, dot, normalize, length, pow, exp, sin as sinTSL, max as maxTSL, min as minTSL, clamp, mix, smoothstep
+} from 'three/tsl';
+import { ruido2TSL } from '../tsl-ayuda.js';
 import { azar } from './plano.js';
 import { ojiva } from './catedral.js';
 import { VENTANAS } from './trazado.js';
@@ -115,47 +121,105 @@ export function pintarVidrieras(lado = 1024) {
 }
 
 // --- cristal, resplandor y manchas de luz -------------------------------
-const FIN = '#include <tonemapping_fragment>\n#include <colorspace_fragment>\n', NIEBLA = 'exp(-uDensidad * uDensidad * vZ * vZ)';
+function comoUniform(u, porDefecto) {
+  if (u && u.isNode) return u;
+  const src = u && typeof u === 'object' && 'value' in u ? u : { value: porDefecto };
+  return uniform(src.value).onFrameUpdate(() => src.value);
+}
+
 export class Vidrieras {
   constructor(comunes, estilo, { lado = 1024 } = {}) {
-    this.textura = new THREE.CanvasTexture(pintarVidrieras(lado)); this.textura.colorSpace = THREE.SRGBColorSpace; this.textura.anisotropy = 8; this.textura.wrapS = this.textura.wrapT = THREE.ClampToEdgeWrapping;
-    const t = estilo.colores.cristal, m = Math.max(...t), tono = new THREE.Vector3(...t.map(v => 0.62 + 0.38 * v / m)); this.uniforms = { ...comunes, uVidrio: { value: this.textura }, uCielo: { value: tono }, uSol: { value: new THREE.Vector3(0, -1, 0) } };
-    this.cristal = new THREE.ShaderMaterial({ name: 'mazmorra-cristal', uniforms: this.uniforms, defines: { DITHERING: '' },
-      vertexShader: /* glsl */`attribute vec3 aLuz; varying vec2 vUv; varying vec3 vP, vN, vLuz; varying float vZ; uniform vec3 uOrigen;
-void main() { vUv = uv; vLuz = aLuz; vec4 p = modelMatrix * vec4(position, 1.0); vN = mat3(modelMatrix) * normal; vP = p.xyz - uOrigen; vec4 v = viewMatrix * p; vZ = -v.z; gl_Position = projectionMatrix * v; }`,
-      fragmentShader: /* glsl */`precision highp float; uniform sampler2D uVidrio; uniform vec3 uCielo, uSol, uOjo, uNiebla, uFarolPos, uFarolColor; uniform float uDensidad, uTiempo, uFarolAlcance; varying vec2 vUv; varying vec3 vP, vN, vLuz; varying float vZ;
-#include <common>
-#include <dithering_pars_fragment>
-float h2(vec2 p) { return fract(sin(dot(p, vec2(41.3, 289.1))) * 43758.5); }
-float r2(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h2(i), h2(i + vec2(1, 0)), f.x), mix(h2(i + vec2(0, 1)), h2(i + vec2(1, 1)), f.x), f.y); }
-void main() {
-  vec3 N = normalize(vN), T = normalize(vec3(N.z, 0.0, -N.x)), D = normalize(vP - uOjo); vec2 q = vec2(dot(vP, T), vP.y);
-  // el vidrio soplado no es plano: cada zona desvía un poco lo que se ve a su través
-  vec2 o = vec2(r2(q * 7.0) + 0.5 * r2(q * 17.0), r2(q * 7.0 + 31.0) + 0.5 * r2(q * 17.0 + 9.0)) - 0.75;
-  vec3 c = texture2D(uVidrio, vUv + o * 0.0011).rgb; float claro = max(c.r, max(c.g, c.b)), cos1 = max(0.25, abs(dot(D, N)));
-  c = pow(c, vec3(mix(1.12, 1.5, clamp((1.0 / cos1 - 1.0) * 0.5, 0.0, 1.0)))); // de lado hay más vidrio que atravesar
-  // lo de fuera: cielo con nubes, a varios metros por detrás; se desplaza al caminar
-  vec2 f = q + vec2(dot(D, T), D.y) / cos1 * 7.0 + o * 1.6; float nube = r2(f * 0.32) * 0.6 + r2(f * 0.8 + 5.0) * 0.4;
-  float cielo = mix(0.5, 1.35, smoothstep(0.25, 0.75, nube)) * (0.8 + 0.25 * smoothstep(-0.4, 0.8, D.y)); float sol = pow(max(dot(D, -uSol), 0.0), 7.0);
-  vec3 col = c * uCielo * (cielo * 1.75 + sol * 2.2) + c * c * sol * 0.8;
-  // brillo de las velas y del farol en la cara de dentro, y plomo mate
-  vec3 n = normalize(N + (T * o.x + vec3(0.0, 1.0, 0.0) * o.y) * 0.22), F = uFarolPos - vP; float df = length(F), fres = 0.04 + 0.5 * pow(1.0 - cos1, 5.0), plomo = 1.0 - smoothstep(0.004, 0.05, claro);
-  col += vLuz * (fres * (0.5 + o.x) * (1.0 - plomo) + 0.035 * plomo); col += uFarolColor * pow(max(dot(n, normalize(F / df - D)), 0.0), 60.0) * max(0.0, 1.0 - df / uFarolAlcance) * 0.5;
-  gl_FragColor = vec4(mix(uNiebla, col, ${NIEBLA}), 1.0);
-  ${FIN}#include <dithering_fragment>
-}` });
+    this.textura = new THREE.CanvasTexture(pintarVidrieras(lado));
+    this.textura.colorSpace = THREE.SRGBColorSpace;
+    this.textura.anisotropy = 8;
+    this.textura.wrapS = this.textura.wrapT = THREE.ClampToEdgeWrapping;
+    const t = estilo.colores.cristal, m = Math.max(...t);
+    const tono = new THREE.Vector3(...t.map(v => 0.62 + 0.38 * v / m));
+    const tVidrio = texture(this.textura);
+    const uCielo = uniform(tono);
+    const uSol = uniform(new THREE.Vector3(0, -1, 0));
+    const uOrigen = comoUniform(comunes.uOrigen, new THREE.Vector3());
+    const uOjo = comoUniform(comunes.uOjo, new THREE.Vector3());
+    const uNiebla = comoUniform(comunes.uNiebla, new THREE.Vector3());
+    const uDensidad = comoUniform(comunes.uDensidad, 0.01);
+    const uTiempo = comoUniform(comunes.uTiempo, 0);
+    const uFarolPos = comoUniform(comunes.uFarolPos, new THREE.Vector3(0, -999, 0));
+    const uFarolColor = comoUniform(comunes.uFarolColor, new THREE.Vector3(1.5, 1.02, 0.62));
+    const uFarolAlcance = comoUniform(comunes.uFarolAlcance, 11);
+    this.uniforms = { ...comunes, uVidrio: tVidrio, uCielo, uSol };
+
+    const vP = positionWorld.sub(uOrigen);
+    const vN = normalize(normalWorldGeometry);
+    const vZ = positionView.z.negate();
+    const niebla = () => exp(uDensidad.mul(uDensidad).mul(vZ).mul(vZ).negate());
+
+    this.cristal = new THREE.MeshBasicNodeMaterial({
+      name: 'mazmorra-cristal', dithering: true, fog: false
+    });
+    const vLuz = varying(attribute('aLuz', 'vec3'), 'vVidLuz');
+    this.cristal.colorNode = Fn(() => {
+      const N = normalize(vN);
+      const T = normalize(vec3(N.z, 0.0, N.x.negate()));
+      const D = normalize(vP.sub(uOjo));
+      const q = vec2(dot(vP, T), vP.y);
+      const o = vec2(
+        ruido2TSL(q.mul(7.0)).add(ruido2TSL(q.mul(17.0)).mul(0.5)),
+        ruido2TSL(q.mul(7.0).add(31.0)).add(ruido2TSL(q.mul(17.0).add(9.0)).mul(0.5))
+      ).sub(0.75);
+      const c0 = tVidrio.sample(uv().add(o.mul(0.0011))).rgb;
+      const claro = maxTSL(c0.r, maxTSL(c0.g, c0.b));
+      const cos1 = maxTSL(0.25, abs(dot(D, N)));
+      const c = c0.max(vec3(0.0)).pow(vec3(mix(1.12, 1.5, clamp(float(1.0).div(cos1).sub(1.0).mul(0.5), 0.0, 1.0))));
+      const f = q.add(vec2(dot(D, T), D.y).div(cos1).mul(7.0)).add(o.mul(1.6));
+      const nube = ruido2TSL(f.mul(0.32)).mul(0.6).add(ruido2TSL(f.mul(0.8).add(5.0)).mul(0.4));
+      const cielo = mix(0.5, 1.35, smoothstep(0.25, 0.75, nube)).mul(float(0.8).add(smoothstep(-0.4, 0.8, D.y).mul(0.25)));
+      const sol = pow(maxTSL(dot(D, uSol.negate()), 0.0), 7.0);
+      const col = c.mul(uCielo).mul(cielo.mul(1.75).add(sol.mul(2.2))).add(c.mul(c).mul(sol).mul(0.8)).toVar();
+      const n = normalize(N.add(T.mul(o.x).add(vec3(0.0, 1.0, 0.0).mul(o.y)).mul(0.22)));
+      const F = uFarolPos.sub(vP);
+      const df = maxTSL(length(F), 0.001);
+      const fres = float(0.04).add(pow(float(1.0).sub(cos1), 5.0).mul(0.5));
+      const plomo = float(1.0).sub(smoothstep(0.004, 0.05, claro));
+      col.addAssign(vLuz.mul(fres.mul(float(0.5).add(o.x)).mul(float(1.0).sub(plomo)).add(plomo.mul(0.035))));
+      col.addAssign(uFarolColor.mul(pow(maxTSL(dot(n, normalize(F.div(df).sub(D))), 0.0), 60.0)).mul(maxTSL(0.0, float(1.0).sub(df.div(uFarolAlcance)))).mul(0.5));
+      return mix(uNiebla, col, niebla());
+    })();
+    this.cristal.uniforms = this.uniforms;
+    this.cristal.userData.tslTipo = 'mazmorra-cristal';
+
     // aire que se ilumina delante de la ventana: la misma vidriera, muy borrosa y algo más grande
-    this.resplandor = new THREE.ShaderMaterial({ name: 'mazmorra-resplandor', transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: this.uniforms,
-      vertexShader: 'attribute vec2 aSitio; varying vec2 vUv, vS; varying float vZ; void main(){ vUv = uv; vS = aSitio; vec4 v = modelViewMatrix * vec4(position, 1.0); vZ = -v.z; gl_Position = projectionMatrix * v; }',
-      fragmentShader: `precision highp float; uniform sampler2D uVidrio; uniform vec3 uCielo; uniform float uDensidad; varying vec2 vUv, vS; varying float vZ;
-void main(){ vec2 d = max(abs(vS) - vec2(0.45), 0.0) / 0.55; float m = max(0.0, 1.0 - length(d)); m *= m; gl_FragColor = vec4(texture2D(uVidrio, vUv, 5.5).rgb * uCielo * m * 0.22 * ${NIEBLA} * smoothstep(0.5, 5.0, vZ), 1.0);
-${FIN}}` });
+    this.resplandor = new THREE.MeshBasicNodeMaterial({
+      name: 'mazmorra-resplandor', transparent: true, depthWrite: false,
+      blending: THREE.AdditiveBlending, fog: false
+    });
+    const vS = varying(attribute('aSitio', 'vec2'), 'vVidSitio');
+    this.resplandor.colorNode = Fn(() => {
+      const d = maxTSL(abs(vS).sub(vec2(0.45)), vec2(0.0)).div(0.55);
+      const mVal = maxTSL(0.0, float(1.0).sub(length(d)));
+      const m2 = mVal.mul(mVal);
+      return tVidrio.sample(uv()).level(5.5).rgb.mul(uCielo).mul(m2).mul(0.22).mul(niebla()).mul(smoothstep(0.5, 5.0, vZ));
+    })();
+    this.resplandor.uniforms = this.uniforms;
+    this.resplandor.userData.tslTipo = 'mazmorra-resplandor';
+
     // mancha de colores en el suelo: multiplica lo que ya hay pintado, así se ven la piedra y la alfombra debajo
-    this.mancha = new THREE.ShaderMaterial({ name: 'mazmorra-mancha', transparent: true, depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.DstColorFactor, blendDst: THREE.OneFactor, uniforms: this.uniforms,
-      vertexShader: 'attribute float aFuerza; varying vec2 vUv; varying float vZ, vF; void main(){ vUv = uv; vF = aFuerza; vec4 v = modelViewMatrix * vec4(position, 1.0); vZ = -v.z; gl_Position = projectionMatrix * v; }',
-      fragmentShader: `precision highp float; uniform sampler2D uVidrio; uniform vec3 uCielo; uniform float uDensidad, uTiempo; varying vec2 vUv; varying float vZ, vF;
-void main(){ vec3 c = (texture2D(uVidrio, vUv, 2.2).rgb + texture2D(uVidrio, vUv + vec2(0.0016, 0.003), 2.2).rgb + texture2D(uVidrio, vUv - vec2(0.0016, 0.003), 2.2).rgb) / 3.0;
-gl_FragColor = vec4(pow(c, vec3(0.8)) * uCielo * vF * (0.93 + 0.07 * sin(uTiempo * 0.4)) * ${NIEBLA}, 1.0); }` });
+    this.mancha = new THREE.MeshBasicNodeMaterial({
+      name: 'mazmorra-mancha', transparent: true, depthWrite: false,
+      blending: THREE.CustomBlending, blendSrc: THREE.DstColorFactor, blendDst: THREE.OneFactor,
+      fog: false, toneMapped: false
+    });
+    const vF = varying(attribute('aFuerza', 'float'), 'vVidFuerza');
+    this.mancha.colorNode = Fn(() => {
+      const vUv = uv();
+      const c = tVidrio.sample(vUv).level(2.2).rgb
+        .add(tVidrio.sample(vUv.add(vec2(0.0016, 0.003))).level(2.2).rgb)
+        .add(tVidrio.sample(vUv.sub(vec2(0.0016, 0.003))).level(2.2).rgb)
+        .div(3.0);
+      return c.max(vec3(0.0)).pow(vec3(0.8)).mul(uCielo).mul(vF).mul(float(0.93).add(sinTSL(uTiempo.mul(0.4)).mul(0.07))).mul(niebla());
+    })();
+    this.mancha.uniforms = this.uniforms;
+    this.mancha.userData.tslTipo = 'mazmorra-mancha';
+
     this.lista = [this.cristal, this.resplandor, this.mancha];
   }
   // `ventanas`: [{ x, y, z, r, a, alto, trozo, sol: [dx, dy, dz] | null }], con (x, y, z) en el centro de abajo y `suelo` la altura del piso

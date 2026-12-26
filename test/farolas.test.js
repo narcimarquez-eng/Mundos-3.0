@@ -25,7 +25,8 @@ test('el cristal pasa a ser transparente y brilla con el encendido; otros materi
 test('un halo por farola, en una sola pieza', async () => {
   const F = await import('../js/farolas.js');
   const h = F.crearHalos([{ x: 0, y: 3, z: 0 }, { x: 10, y: 3, z: 0, escala: 2 }], 2);
-  assert.strictEqual(h.geometry.attributes.position.count, 2);
+  assert.strictEqual(h.count, 2);
+  assert.strictEqual(h.geometry.attributes.aPos.count, 2);
   assert.deepStrictEqual([...h.geometry.attributes.aTam.array], [2, 4]);
   assert.ok(h.geometry.boundingSphere.containsPoint(h.position.clone().set(11, 3, 0)));
 });

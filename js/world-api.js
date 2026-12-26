@@ -9,8 +9,9 @@ import { modoTrazo, aplicarTrazo, resolverRelacion, expandirColocacion, conjunto
 import { revisar } from './world-revision.js';
 import { buscarRuta, basesLlanas } from './world-rutas.js';
 import { zonaDeImagen, leerImagen } from './world-imagen.js';
+import { obtenerInfoGPU } from './motor-webgpu.js';
 
-export const WORLD_API_VERSION = '2.6.0';
+export const WORLD_API_VERSION = '3.0.0';
 
 const DEG = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
@@ -2208,7 +2209,7 @@ export function getBlueprintSchema(E) {
       'WorldAPI.registerAsset(id, config)': 'Registra un modelo local (assets/models/… o URL) o un asset de Poly Haven reutilizable en blueprints.',
       'WorldAPI.searchPolyHaven(type, opts)': 'Async. Consulta en directo la API CC0 de Poly Haven (models | textures | hdris).',
       'WorldAPI.setCamera(presetOrConfig)': 'Posiciona la cámara en "hero", "aerial", "walk_start" o { pos: [x,y,z], lookAt: [x,y,z] }.',
-      'WorldAPI.captureViews(presets, options)': 'Async. Oculta UI, fuerza render WebGL/EffectComposer y devuelve [{ preset, dataUrl }].',
+      'WorldAPI.captureViews(presets, options)': 'Async. Oculta UI, fuerza render WebGPU/RenderPipeline y devuelve [{ preset, dataUrl }].',
       'WorldAPI.getSceneReport()': 'Devuelve informe compacto con POIs, pendientes, draw calls, triángulos, vegetación, FPS medios y warnings. Cada warning trae code, message, at [x, z] y, si se puede arreglar solo, fix: un parche listo para WorldAPI.patch(w.fix). captureMap los marca con números rojos. Avisa de caminos empinados o cortados por el agua, objetos en el paso, bases en el aire, puentes que no cruzan nada o quedan cortos, cascadas sin pared, ríos cuesta arriba, salidas bloqueadas y cámaras enterradas.',
       'WorldAPI.registerSkyboxPreset(id, cfg)': 'Registra un preset local adicional de skybox/niebla/horizonte en el registro interno.'
     },
@@ -3480,7 +3481,7 @@ export function crearWorldAPI(ctx) {
           if (typeof escena._montesAlDia === 'function') escena._montesAlDia(cam);
           if (escena.vegetacion && escena.vegetacion.alDia) await escena.vegetacion.alDia(cam);
 
-          // Forzar renderizado (EffectComposer si está activo o WebGLRenderer directo) justo antes de toDataURL
+          // Forzar renderizado (RenderPipeline si está activo o WebGPURenderer directo) justo antes de toDataURL
           if (typeof escena.render === 'function') {
             escena.render(cam);
           } else if (escena.scene) {
@@ -3775,7 +3776,8 @@ export function crearWorldAPI(ctx) {
           vegetationInstances,
           geometries,
           textures,
-          avgFps
+          avgFps,
+          backend: escena && escena.renderer ? obtenerInfoGPU(escena.renderer) : null
         },
         warnings
       };

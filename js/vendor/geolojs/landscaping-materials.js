@@ -3,111 +3,94 @@
 // handling) and a directional sandstone bedding coordinate.
 // Project-generated maps from assets/landscaping-v3; no third-party scans.
 
-function prepare(THREE, texture, color, anisotropy) {
-  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
-  texture.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-  texture.anisotropy = anisotropy;
-  texture.needsUpdate = true;
-  return texture;
-}
+import * as THREE_MOD from 'three/webgpu';
+import {
+  Fn, float, vec2, vec3, vec4, uniform, texture,
+  positionWorld, normalWorldGeometry, cameraViewMatrix,
+  abs, pow, max, sin, normalize, transformNormalToView, materialColor, materialRoughness
+} from 'three/tsl';
 
-const TRI_COMMON = `
-varying vec3 vTriWorldPos;
-varying vec3 vTriWorldNormal;
-uniform float uTriScale;
-uniform float uTriNormalStrength;
-uniform float uStrataAmp;
-uniform float uStrataFreq;
-vec3 triWeights(){
-  vec3 w = pow(abs(normalize(vTriWorldNormal)), vec3(4.0));
-  return w / max(w.x + w.y + w.z, 0.0001);
+function prepare(THREE, textureObj, color, anisotropy) {
+  textureObj.wrapS = textureObj.wrapT = THREE.RepeatWrapping;
+  textureObj.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  textureObj.anisotropy = anisotropy;
+  textureObj.needsUpdate = true;
+  return textureObj;
 }
-vec2 triUvX(){ return vTriWorldPos.zy * uTriScale; }
-vec2 triUvY(){ return vTriWorldPos.xz * uTriScale; }
-vec2 triUvZ(){ return vTriWorldPos.xy * uTriScale; }
-`;
 
 export function addTriplanarProjection(material, { metresPerTile, normalStrength = 1.6, strata = 0 }) {
-  material.onBeforeCompile = shader => {
-    shader.uniforms.uTriScale = { value: 1 / metresPerTile };
-    shader.uniforms.uTriNormalStrength = { value: normalStrength };
-    shader.uniforms.uStrataAmp = { value: strata ? 0.16 : 0 };
-    shader.uniforms.uStrataFreq = { value: 1 / 0.44 };
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vTriWorldPos;\nvarying vec3 vTriWorldNormal;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvTriWorldPos=(modelMatrix*vec4(transformed,1.0)).xyz;\nvTriWorldNormal=normalize(mat3(modelMatrix)*objectNormal);');
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', `#include <common>\n${TRI_COMMON}`)
-      .replace('#include <map_fragment>', `#ifdef USE_MAP
-vec3 twMap = triWeights();
-vec4 triColor = texture2D(map, triUvX()) * twMap.x
-  + texture2D(map, triUvY()) * twMap.y
-  + texture2D(map, triUvZ()) * twMap.z;
-if (uStrataAmp > 0.0) {
-  // Directional bedding coordinate: vertical in world space, consistent
-  // horizontally on side faces, and suppressed on the crown by the Y weight.
-  float layer = vTriWorldPos.y * uStrataFreq
-    + sin(vTriWorldPos.x * 0.61) * 0.22 + sin(vTriWorldPos.z * 0.47) * 0.18;
-  float band = sin(layer * 6.28318) * 0.5 + sin(layer * 12.566 + 1.7) * 0.24;
-  float sideness = 1.0 - twMap.y;
-  triColor.rgb *= 1.0 + band * uStrataAmp * sideness;
-}
-diffuseColor *= triColor;
-#endif`)
-      .replace('#include <roughnessmap_fragment>', `float roughnessFactor = roughness;
-#ifdef USE_ROUGHNESSMAP
-vec3 twRough = triWeights();
-float triRough = texture2D(roughnessMap, triUvX()).g * twRough.x
-  + texture2D(roughnessMap, triUvY()).g * twRough.y
-  + texture2D(roughnessMap, triUvZ()).g * twRough.z;
-roughnessFactor *= triRough;
-#endif`)
-      .replace('#include <normal_fragment_maps>', `#ifdef USE_NORMALMAP
-{
-  vec3 twN = triWeights();
-  vec3 wN = normalize(vTriWorldNormal);
-  vec3 tnx = texture2D(normalMap, triUvX()).xyz * 2.0 - 1.0;
-  vec3 tny = texture2D(normalMap, triUvY()).xyz * 2.0 - 1.0;
-  vec3 tnz = texture2D(normalMap, triUvZ()).xyz * 2.0 - 1.0;
-  tnx.xy *= uTriNormalStrength;
-  tny.xy *= uTriNormalStrength;
-  tnz.xy *= uTriNormalStrength;
-  // Whiteout blend: tangential detail plus world-normal component per axis;
-  // the signed normal component sets orientation (absolute value on the detail axis).
-  tnx = vec3(tnx.xy + wN.zy, abs(tnx.z) * wN.x);
-  tny = vec3(tny.xy + wN.xz, abs(tny.z) * wN.y);
-  tnz = vec3(tnz.xy + wN.xy, abs(tnz.z) * wN.z);
-  vec3 blended = normalize(
-    tnx.zyx * twN.x
-    + tny.xzy * twN.y
-    + tnz.xyz * twN.z
-  );
-  normal = normalize((viewMatrix * vec4(blended, 0.0)).xyz);
-}
-#endif`);
+  const uTriScale = uniform(1 / metresPerTile);
+  const uTriNormalStrength = uniform(normalStrength);
+  const uStrataAmp = uniform(strata ? 0.16 : 0);
+  const uStrataFreq = uniform(1 / 0.44);
+  const wPos = positionWorld;
+  const wN = normalize(normalWorldGeometry);
+  const triWeights = () => {
+    const w = pow(abs(wN), vec3(4.0));
+    return w.div(max(w.x.add(w.y).add(w.z), 0.0001));
   };
-  material.customProgramCacheKey = () => `landscaping-triplanar-v5:${metresPerTile}:${normalStrength}:${strata}`;
+  const uvX = wPos.zy.mul(uTriScale);
+  const uvY = wPos.xz.mul(uTriScale);
+  const uvZ = wPos.xy.mul(uTriScale);
+
+  if (material.map) {
+    const tMap = texture(material.map);
+    material.colorNode = Fn(() => {
+      const tw = triWeights();
+      const triColor = tMap.sample(uvX).mul(tw.x)
+        .add(tMap.sample(uvY).mul(tw.y))
+        .add(tMap.sample(uvZ).mul(tw.z)).toVar();
+      if (strata) {
+        const layer = wPos.y.mul(uStrataFreq)
+          .add(sin(wPos.x.mul(0.61)).mul(0.22))
+          .add(sin(wPos.z.mul(0.47)).mul(0.18));
+        const band = sin(layer.mul(6.28318)).mul(0.5).add(sin(layer.mul(12.566).add(1.7)).mul(0.24));
+        const sideness = float(1.0).sub(tw.y);
+        triColor.rgb.mulAssign(float(1.0).add(band.mul(uStrataAmp).mul(sideness)));
+      }
+      return triColor.rgb.mul(material.color ? uniform(material.color) : vec3(1.0));
+    })();
+  }
+  if (material.roughnessMap) {
+    const tRough = texture(material.roughnessMap);
+    const uRough = uniform(material.roughness != null ? material.roughness : 1.0);
+    material.roughnessNode = Fn(() => {
+      const tw = triWeights();
+      return tRough.sample(uvX).g.mul(tw.x)
+        .add(tRough.sample(uvY).g.mul(tw.y))
+        .add(tRough.sample(uvZ).g.mul(tw.z))
+        .mul(uRough);
+    })();
+  }
+  if (material.normalMap) {
+    const tNorm = texture(material.normalMap);
+    material.normalNode = Fn(() => {
+      const twN = triWeights();
+      const tnxRaw = tNorm.sample(uvX).xyz.mul(2.0).sub(1.0);
+      const tnyRaw = tNorm.sample(uvY).xyz.mul(2.0).sub(1.0);
+      const tnzRaw = tNorm.sample(uvZ).xyz.mul(2.0).sub(1.0);
+      const tnx = vec3(tnxRaw.xy.mul(uTriNormalStrength).add(wN.zy), abs(tnxRaw.z).mul(wN.x));
+      const tny = vec3(tnyRaw.xy.mul(uTriNormalStrength).add(wN.xz), abs(tnyRaw.z).mul(wN.y));
+      const tnz = vec3(tnzRaw.xy.mul(uTriNormalStrength).add(wN.xy), abs(tnzRaw.z).mul(wN.z));
+      const blended = normalize(tnx.zyx.mul(twN.x).add(tny.xzy.mul(twN.y)).add(tnz.xyz.mul(twN.z)));
+      return transformNormalToView(blended);
+    })();
+  }
+  material.userData = material.userData || {};
   material.userData.projection = 'metric-triplanar-v5';
+  material.userData.tslTipo = 'landscaping-triplanar-v5';
   return material;
 }
 
 export function createTriplanarWeightsMaterial(THREE) {
-  return new THREE.ShaderMaterial({
-    name: 'landscaping-v9-weights-debug',
-    vertexShader: `
-      varying vec3 vWorldNormal;
-      void main(){
-        vWorldNormal = normalize(mat3(modelMatrix) * normal);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }`,
-    fragmentShader: `
-      varying vec3 vWorldNormal;
-      void main(){
-        vec3 w = pow(abs(normalize(vWorldNormal)), vec3(4.0));
-        w /= max(w.x + w.y + w.z, 0.0001);
-        gl_FragColor = vec4(w, 1.0);
-      }`
-  });
+  const MatBasic = (THREE && THREE.MeshBasicNodeMaterial) || THREE_MOD.MeshBasicNodeMaterial;
+  const m = new MatBasic({ name: 'landscaping-v9-weights-debug' });
+  m.colorNode = Fn(() => {
+    const w = pow(abs(normalize(normalWorldGeometry)), vec3(4.0));
+    return w.div(max(w.x.add(w.y).add(w.z), 0.0001));
+  })();
+  m.userData.tslTipo = 'landscaping-v9-weights-debug';
+  return m;
 }
 
 export async function createLandscapingTriplanarMaterialsV5(THREE, renderer) {
@@ -116,9 +99,15 @@ export async function createLandscapingTriplanarMaterialsV5(THREE, renderer) {
     return r.json();
   });
   const loader = new THREE.TextureLoader();
-  const anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  const maxAniso = (renderer && typeof renderer.getMaxAnisotropy === 'function'
+    ? renderer.getMaxAnisotropy()
+    : (renderer && renderer.capabilities && typeof renderer.capabilities.getMaxAnisotropy === 'function'
+      ? renderer.capabilities.getMaxAnisotropy()
+      : 8)) || 8;
+  const anisotropy = Math.min(8, maxAniso);
   const materials = new Map();
   const textures = [];
+  const MatStd = THREE.MeshStandardNodeMaterial || THREE_MOD.MeshStandardNodeMaterial;
   for (const recipe of manifest.assets) {
     const [map, roughnessMap, normalMap] = await Promise.all([
       loader.loadAsync(recipe.imgUrl),
@@ -131,7 +120,7 @@ export async function createLandscapingTriplanarMaterialsV5(THREE, renderer) {
     prepare(THREE, normalMap, false, anisotropy);
     const type = recipe.id.replace('landscape_rock_', '');
     const make = role => {
-      const material = new THREE.MeshStandardMaterial({
+      const material = new MatStd({
         name: `${recipe.id}:triplanar-v5:${role}`,
         color: '#ffffff', map, roughnessMap, normalMap,
         roughness: recipe.roughness, metalness: 0,
@@ -139,9 +128,6 @@ export async function createLandscapingTriplanarMaterialsV5(THREE, renderer) {
       });
       addTriplanarProjection(material, {
         metresPerTile: recipe.tileScaleM,
-        // The maps already contain pronounced microrelief, so the manifest
-        // value is the working geology value. A hidden multiplier made sandstone
-        // look too sculpted, especially in grazing light.
         normalStrength: Math.min(1.6, recipe.normalStrength),
         strata: type === 'sandstone' ? 1 : 0
       });

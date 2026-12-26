@@ -6,7 +6,7 @@
   <title>Generador Procedural de Pueblos 3D HD - Estilo Lineage 2</title>
   <link rel="icon" href="data:,">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
-  <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}</script>
+  <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js","three/webgpu":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js","three/tsl":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}</script>
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js">
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.core.js">
   <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/controls/OrbitControls.js">
@@ -571,7 +571,7 @@
     </div>
     <div class="checkbox-grid" style="grid-template-columns:1fr 1fr;margin-top:4px">
       <label class="checkbox-item" title="Sombras en cascada (3 rangos con texel snapping)"><input type="checkbox" id="chk-pf-csm" data-pilar="csm" checked> Cascadas CSM</label>
-      <label class="checkbox-item" title="UnrealBloomPass sutil (EffectComposer)"><input type="checkbox" id="chk-pf-bloom" data-pilar="bloom" checked> Bloom</label>
+      <label class="checkbox-item" title="Bloom sutil (RenderPipeline TSL)"><input type="checkbox" id="chk-pf-bloom" data-pilar="bloom" checked> Bloom</label>
       <label class="checkbox-item" title="Oclusión ambiental SSAO"><input type="checkbox" id="chk-pf-ssao" data-pilar="ssao"> SSAO</label>
       <label class="checkbox-item" title="Ajuste automático de perfil según FPS"><input type="checkbox" id="chk-pf-autoFps" data-pilar="autoFps"> Auto-FPS</label>
     </div>
@@ -624,6 +624,7 @@
     } from './js/fotorrealismo.js';
     import { PipelinePostprocesado, crearOverlayComparador } from './js/postprocesado.js';
     import { CieloDinamico } from './js/cielo-dinamico.js';
+    import { crearRendererWebGPU } from './js/motor-webgpu.js';
 
     if (window.innerWidth < 768) {
       document.getElementById('ui-panel').classList.add('collapsed');
@@ -640,7 +641,7 @@
     const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.4, 650);
     camera.position.set(0, 75, 125);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    const renderer = await crearRendererWebGPU({ antialias: true, powerPreference: 'high-performance' });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.shadowMap.enabled = true;
@@ -871,7 +872,7 @@
       csmPueblo.aplicarLuz(sunLight.color, intensidadSolPueblo);
       csmPueblo.actualizar(camera, dirSolVec, controls.target, 115, 420);
 
-      // Pilar 5 + Mejora 2: ACESFilmic, sRGB, PCFShadowMap, órbita suave y EffectComposer (Bloom + SSAO)
+      // Pilar 5 + Mejora 2: ACESFilmic, sRGB, PCFShadowMap, órbita suave y RenderPipeline (Bloom + SSAO)
       aplicarPostprocesado(renderer, sunLight, controls, pilaresFoto.post, {
         calidad: 'media', perfil: pilaresFoto.perfil, dia, exposicion: exp, dampingFactor: 0.08, scene
       });

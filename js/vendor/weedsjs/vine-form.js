@@ -164,6 +164,7 @@ function template(){
   }
   function geometry(){
     const geo=new T.InstancedBufferGeometry()
+    geo.instanceCount=0
     const source=new T.InterleavedBuffer(new Float32Array(data),18)
     for(const [name,size,offset] of [['position',3,0],['normal',3,3],['spur',4,6],['hinge',4,10],['organ',4,14]]){
       geo.setAttribute(name,new T.InterleavedBufferAttribute(source,size,offset))

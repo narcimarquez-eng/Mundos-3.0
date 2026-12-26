@@ -131,8 +131,8 @@ export function crearPMREMProcedural(renderer, opts) {
   });
   mat.colorNode = Fn(() => {
     const d = normalize(vDir);
-    const colArriba = mix(uHoriz, uCielo, pow(clamp(d.y, 0.0, 1.0), 0.55));
-    const colAbajo = mix(uHoriz, uSuelo, pow(clamp(d.y.negate(), 0.0, 1.0), 0.45));
+    const colArriba = mix(uHoriz, uCielo, pow(clamp(d.y, 1e-5, 1.0), 0.55));
+    const colAbajo = mix(uHoriz, uSuelo, pow(clamp(d.y.negate(), 1e-5, 1.0), 0.45));
     const col = d.y.greaterThanEqual(0.0).select(colArriba, colAbajo);
     const s = max(dot(d, normalize(uDirSol)), 0.0);
     return col.add(uSol.mul(pow(s, 14.0).mul(0.45).add(pow(s, 180.0).mul(2.4))));
@@ -1347,7 +1347,7 @@ export function crearAtmosferaVolumetrica(radio) {
     const nds = max(dot(d, dSol), 0.0);
     const haciaSol = pow(nds, 4.0);
     const haz = sin(vUv.x.mul(62.8318).add(u.uTiempo.mul(0.08))).mul(0.5).add(0.5);
-    const haces = pow(haz, 2.2).mul(pow(nds, 6.0)).mul(float(1.0).sub(smoothstep(0.55, 0.98, vUv.y)));
+    const haces = pow(max(haz, 1e-5), 2.2).mul(pow(nds, 6.0)).mul(float(1.0).sub(smoothstep(0.55, 0.98, vUv.y)));
     return mix(u.uColorHoriz, u.uColorSol, clamp(haciaSol.mul(0.65).add(haces.mul(0.5)), 0.0, 0.85));
   })();
   matBruma.opacityNode = Fn(() => {
@@ -1361,7 +1361,7 @@ export function crearAtmosferaVolumetrica(radio) {
     const capa2 = ruido2TSL(uvN.mul(2.3).sub(vec2(u.uTiempo.mul(0.025), 0.0)));
     const bruma = float(0.55).add(capa1.mul(0.65).add(capa2.mul(0.35)).mul(0.45)).mul(banda);
     const haz = sin(vUv.x.mul(62.8318).add(u.uTiempo.mul(0.08))).mul(0.5).add(0.5);
-    const haces = pow(haz, 2.2).mul(pow(nds, 6.0)).mul(float(1.0).sub(smoothstep(0.55, 0.98, vUv.y)));
+    const haces = pow(max(haz, 1e-5), 2.2).mul(pow(nds, 6.0)).mul(float(1.0).sub(smoothstep(0.55, 0.98, vUv.y)));
     return clamp(bruma.mul(0.24).add(haces.mul(0.16)).mul(u.uIntensidad), 0.0, 0.36);
   })();
   matBruma.userData.tslTipo = 'atmosfera-volumetrica';

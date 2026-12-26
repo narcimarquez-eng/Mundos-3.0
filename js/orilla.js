@@ -20,6 +20,8 @@ export function texturaHondura(esc) {
 }
 export function texturaHonda() { // una sola casilla de 60 m: mientras no haya mapa
   const t = new THREE.DataTexture(new Uint16Array([THREE.DataUtils.toHalfFloat(60)]), 1, 1, THREE.RedFormat, THREE.HalfFloatType);
+  t.minFilter = t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = false;
   t.needsUpdate = true;
   return t;
 }
@@ -63,7 +65,7 @@ export function vaivenOrillaTSL(xz, t) {
 export function honduraEnTSL(xz, uFondoNode, uFondoRectNode, uFondoFueraNode) {
   const uv = xz.sub(uFondoRectNode.xy).div(uFondoRectNode.z);
   const uvt = uv.mul(uFondoRectNode.w).add(float(0.5).mul(float(1.0).sub(uFondoRectNode.w)));
-  const h = uFondoNode.sample(clamp(uvt, vec2(0.0), vec2(1.0))).r;
+  const h = uFondoNode.sample(clamp(uvt, vec2(0.0), vec2(1.0))).level(0.0).r;
   const fuera = max(max(uv.negate(), uv.sub(1.0)), vec2(0.0)).mul(uFondoRectNode.z);
   const d = max(fuera.x, fuera.y);
   return d.greaterThan(0.0).select(mix(h, max(h, uFondoFueraNode.x), smoothstep(0.0, uFondoFueraNode.y, d)), h);

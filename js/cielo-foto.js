@@ -18,6 +18,8 @@ export class CieloFoto {
   constructor(ruta) {
     this.ruta = ruta || 'assets/cielos/';
     const blanco = new THREE.DataTexture(new Uint8Array([150, 180, 210, 255]), 1, 1);
+    blanco.minFilter = blanco.magFilter = THREE.LinearFilter;
+    blanco.generateMipmaps = false;
     blanco.needsUpdate = true;
     const tDia = texture(blanco);
     const tOro = texture(blanco);

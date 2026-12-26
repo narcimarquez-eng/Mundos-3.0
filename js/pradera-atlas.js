@@ -2254,6 +2254,8 @@
       let uPisadaViva = null;
       if (uPisadaRef) {
         const neutro = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
+        neutro.minFilter = neutro.magFilter = THREE.LinearFilter;
+        neutro.generateMipmaps = false;
         neutro.needsUpdate = true;
         uPisadaTex = texture(uPisadaRef.value || neutro);
         uPisadaViva = uniform((uPisadaVivaRef && uPisadaVivaRef.value) || 0).onFrameUpdate(() => {

@@ -1496,9 +1496,13 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
     let waterDetTex = null;
     if (typeof THREE !== 'undefined' && THREE.DataTexture) {
       waterNormTex = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+      waterNormTex.minFilter = waterNormTex.magFilter = THREE.LinearFilter;
+      waterNormTex.generateMipmaps = false;
       waterNormTex.wrapS = waterNormTex.wrapT = THREE.RepeatWrapping;
       waterNormTex.needsUpdate = true;
       waterDetTex = new THREE.DataTexture(new Uint8Array([128, 180, 195, 255]), 1, 1);
+      waterDetTex.minFilter = waterDetTex.magFilter = THREE.LinearFilter;
+      waterDetTex.generateMipmaps = false;
       waterDetTex.wrapS = waterDetTex.wrapT = THREE.RepeatWrapping;
       waterDetTex.needsUpdate = true;
     }
@@ -1646,6 +1650,8 @@ import { RepartoLejano, ralearHojas, ramasGruesas } from './reparto-lejano.js';
       }
       if (!tex && typeof THREE !== 'undefined' && THREE.DataTexture) {
         tex = new THREE.DataTexture(new Uint8Array([165, 158, 148, 255]), 1, 1);
+        tex.minFilter = tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = false;
         tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
         tex.needsUpdate = true;
       }

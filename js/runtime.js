@@ -121,7 +121,14 @@ export async function crearMundo(opciones) {
         const alto = Math.max(0, camara.position.y - E.sueloEn(esc, camara.position.x, camara.position.z));
         escena.setFoco(camara.position.x, camara.position.z, THREE.MathUtils.clamp(alto * 2 + 80, 60, 700));
       }
-      escena.render(camara);
+      try {
+        escena.render(camara);
+      } catch (err) {
+        if (!bucle._errRender || t - bucle._errRender > 3000) {
+          bucle._errRender = t;
+          console.error('[runtime] error en render', err);
+        }
+      }
     }
     raf = requestAnimationFrame(bucle);
   }

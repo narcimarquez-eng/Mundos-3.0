@@ -736,7 +736,14 @@ function bucle(t) {
         escena.setFoco(orbita.target.x, orbita.target.z, E.clamp(dist * 0.9, 60, 900));
       }
     }
-    escena.render(camara);
+    try {
+      escena.render(camara);
+    } catch (err) {
+      if (!bucle._errRender || t - bucle._errRender > 3000) {
+        bucle._errRender = t;
+        console.error('[editor] error en render', err);
+      }
+    }
   }
   requestAnimationFrame(bucle);
 }

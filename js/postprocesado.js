@@ -5,7 +5,7 @@ import * as THREE from 'three/webgpu';
 import {
   pass, mrt, normalView, packNormalToRGB, unpackRGBToNormal, sample,
   screenUV, texture, uniform, renderOutput, builtinAOContext,
-  Fn, vec2, vec3, vec4, dot, mix, smoothstep, clamp, float
+  Fn, vec2, vec3, vec4, dot, mix, smoothstep, clamp, float, max
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { ssao } from 'three/addons/tsl/display/SSAONode.js';
@@ -58,7 +58,10 @@ export class PipelinePostprocesado {
       vignette: true
     }, opts || {});
 
-    this.softwareGl = detectarSoftwareRender(this.renderer);
+    const qs = (typeof globalThis.location !== 'undefined' && globalThis.location && globalThis.location.search)
+      ? new URLSearchParams(globalThis.location.search)
+      : null;
+    this.softwareGl = (qs && qs.get('post') === '1') ? false : detectarSoftwareRender(this.renderer);
     this.pipeline = null;
     this.composer = null; // mantenido en null para compatibilidad
     this.scenePass = null;
@@ -72,6 +75,9 @@ export class PipelinePostprocesado {
     this._alto = 0;
     this._pr = 0;
     this._falloComposer = false;
+    this._enPipeline = false;
+    this._framesPipeline = 0;
+    this._onErrorGPU = null;
     this.factorResolucion = 1;
     this.dibujarEscena = null; // (camara, destino) => true si ya ha dibujado la escena (agua realista)
 
@@ -92,6 +98,20 @@ export class PipelinePostprocesado {
         uCalidez: this._uCalidez
       }
     };
+
+    if (this.renderer) {
+      this._onErrorGPU = (info) => {
+        if (!this._falloComposer && (this._enPipeline || this._framesPipeline < 5)) {
+          console.warn('Error GPU durante RenderPipeline WebGPU, volviendo a render directo:', info);
+          this._falloComposer = true;
+        }
+      };
+      if (this.renderer.__webgpuErrorListeners instanceof Set) {
+        this.renderer.__webgpuErrorListeners.add(this._onErrorGPU);
+      } else if (typeof this.renderer.__alErrorGPU === 'function') {
+        this.renderer.__alErrorGPU(this._onErrorGPU);
+      }
+    }
 
     if (!this.softwareGl && this.renderer && this.renderer.isWebGPURenderer) {
       this._inicializar();
@@ -190,8 +210,9 @@ export class PipelinePostprocesado {
     }
 
     if (this.o.bloom) {
-      this.bloomPass = bloom(hdrNode, this._uBloomFuerza, 0.40, this._uBloomUmbral);
-      hdrNode = hdrNode.add(this.bloomPass);
+      const bloomInput = vec4(clamp(max(hdrNode.rgb, vec3(0.0)), vec3(0.0), vec3(32.0)), float(1.0));
+      this.bloomPass = bloom(bloomInput, this._uBloomFuerza, 0.40, this._uBloomUmbral);
+      hdrNode = vec4(hdrNode.rgb.add(this.bloomPass.rgb), hdrNode.a);
     }
 
     let finalNode = renderOutput(hdrNode);
@@ -276,12 +297,14 @@ export class PipelinePostprocesado {
           const rt = this._asegurarWaterRT();
           if (this.dibujarEscena(cam, rt)) {
             if (!this._modoAgua) this._reconstruirGrafo(true);
-            this.pipeline.render();
+            this._enPipeline = true;
+            try { this.pipeline.render(); } finally { this._enPipeline = false; this._framesPipeline++; }
             return;
           }
         }
         if (this._modoAgua) this._reconstruirGrafo(false);
-        this.pipeline.render();
+        this._enPipeline = true;
+        try { this.pipeline.render(); } finally { this._enPipeline = false; this._framesPipeline++; }
         return;
       } catch (e) {
         console.warn('Error en RenderPipeline WebGPU, volviendo a render directo:', e);
@@ -320,6 +343,10 @@ export class PipelinePostprocesado {
   }
 
   dispose() {
+    if (this._onErrorGPU && this.renderer && this.renderer.__webgpuErrorListeners instanceof Set) {
+      this.renderer.__webgpuErrorListeners.delete(this._onErrorGPU);
+      this._onErrorGPU = null;
+    }
     this._limpiarPases();
     if (this._waterRT) { this._waterRT.dispose(); this._waterRT = null; }
     if (this.pipeline && this.pipeline.dispose) this.pipeline.dispose();

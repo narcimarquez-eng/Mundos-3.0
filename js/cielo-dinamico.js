@@ -193,11 +193,11 @@ export class CieloDinamico {
         const cenit = mix(mix(u.uCenitNoche, u.uCenitDia, u.uDia), u.uCenitOcaso, oro.mul(0.85));
         const horiz = mix(mix(u.uHorizonteNoche, u.uHorizonteDia, u.uDia), u.uHorizonteOcaso, oro.mul(0.92));
 
-        const curvaRayleigh = pow(float(1.0).sub(elev), 2.35);
+        const curvaRayleigh = pow(max(float(1.0).sub(elev), 1e-5), 2.35);
         const cielo = mix(cenit, horiz, curvaRayleigh).toVar();
 
         If(oro.greaterThan(0.01), () => {
-          const franja = exp(pow(elev.mul(5.8), 1.6).negate());
+          const franja = exp(pow(max(elev.mul(5.8), 1e-5), 1.6).negate());
           const haciaSol = smoothstep(-0.3, 0.95, cosSol);
           const arrebol = mix(vec3(0.55, 0.34, 0.56), vec3(1.15, 0.46, 0.16), haciaSol);
           cielo.addAssign(arrebol.mul(franja).mul(oro).mul(0.48));
@@ -265,7 +265,7 @@ export class CieloDinamico {
         If(niebla01.greaterThan(0.001), () => {
           const bruma = mix(0.06, 0.55, niebla01);
           const mezclaHoriz = smoothstep(-0.02, float(0.10).add(bruma.mul(0.22)), d.y);
-          cielo.assign(mix(u.uHorizonte, cielo, mix(float(1.0).sub(pow(niebla01, 0.75).mul(0.85)), 1.0, mezclaHoriz)));
+          cielo.assign(mix(u.uHorizonte, cielo, mix(float(1.0).sub(pow(max(niebla01, 1e-5), 0.75).mul(0.85)), 1.0, mezclaHoriz)));
         });
         cielo.assign(mix(u.uHorizonte, cielo, smoothstep(-0.06, 0.01, d.y)));
         res.assign(max(cielo, vec3(0.0)));

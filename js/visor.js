@@ -324,7 +324,14 @@ function bucle(t) {
         escena.setFoco(foco.x, foco.z, THREE.MathUtils.clamp((modo === 'orbita' ? camara.position.distanceTo(orbita.target) : alto * 2 + 60) * 0.9, 50, 700));
       }
     }
-    escena.render(camara);
+    try {
+      escena.render(camara);
+    } catch (err) {
+      if (!bucle._errRender || t - bucle._errRender > 3000) {
+        bucle._errRender = t;
+        console.error('[visor] error en render', err);
+      }
+    }
   }
   requestAnimationFrame(bucle);
 }

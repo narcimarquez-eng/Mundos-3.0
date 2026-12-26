@@ -26,6 +26,8 @@ function nodosHuellas() {
   if (_nodosHuellas) return _nodosHuellas;
   if (!_texHuellaNeutro) {
     _texHuellaNeutro = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1, THREE.RGBAFormat);
+    _texHuellaNeutro.minFilter = _texHuellaNeutro.magFilter = THREE.LinearFilter;
+    _texHuellaNeutro.generateMipmaps = false;
     _texHuellaNeutro.needsUpdate = true;
   }
   const uTex = texture(HUELLAS.tex.value || _texHuellaNeutro);

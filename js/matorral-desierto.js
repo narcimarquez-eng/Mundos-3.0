@@ -6,7 +6,13 @@
 // Dónde crece: en la arena (dunas, playas, orillas) siempre, poco y disperso; con bioma desierto, además en tierra,
 // grava, hierba seca y arenisca. Nunca en caminos, pueblos, lagos, agua, pendientes fuertes ni donde se pintó
 // «Sin vegetación». Se reparte en teselas que se calculan una vez y se guardan, como la hierba.
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import {
+  Fn, If, Discard, vec2, vec3, uniform, texture, varying,
+  attribute, uv, positionLocal, positionGeometry, positionView, viewportCoordinate,
+  dot, sin, cos, fract, clamp, max
+} from 'three/tsl';
+import { origenInstanciaTSL, normalSinGiroTSL } from './tsl-ayuda.js';
 
 const E = window.Escenario;
 const rutaMundos = r => (typeof r === 'string' && r && !/^([a-z][a-z0-9+.-]*:|\/)/i.test(r) ? (globalThis.MUNDOS_BASE || '') : '') + r;
@@ -46,7 +52,7 @@ function geometriaCruz() {
     }
     idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
   }
-  const g = new THREE.InstancedBufferGeometry();
+  const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
   g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));

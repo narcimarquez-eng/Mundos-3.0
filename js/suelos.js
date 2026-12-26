@@ -690,7 +690,7 @@ function comoUniformNode(v, defecto) {
 }
 
 export function materialTerreno(suelos, mezcla, esc, opts) {
-  if (!sinHuella) { sinHuella = new THREE.DataTexture(new Uint8Array(1), 1, 1, THREE.RedFormat); sinHuella.needsUpdate = true; }
+  if (!sinHuella) { sinHuella = new THREE.DataTexture(new Uint8Array(1), 1, 1, THREE.RedFormat); sinHuella.minFilter = sinHuella.magFilter = THREE.LinearFilter; sinHuella.generateMipmaps = false; sinHuella.needsUpdate = true; }
   const comp = (opts && opts.compartidos) || null;
   const propios = (opts && opts.propios) || new Set(['uMezcla', 'uTam', 'uRes']);
   const usar = (k, crear) => (comp && !propios.has(k) && comp[k] ? comp[k] : crear());
@@ -778,8 +778,8 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
         If(lz.lessThanEqual(1.65).and(lz.greaterThanEqual(zMin)).and(abs(lx).lessThan(cd.x.mul(1.04))), () => {
           const uC = lx.div(max(0.5, cd.x.mul(1.04)));
           const yTecho = cd.w.greaterThan(1.5).select(
-            cp.y.add(cd.y.mul(float(0.64).add(pow(max(0.0, float(1.0).sub(abs(uC))), 0.72).mul(0.42)))),
-            cp.y.add(cd.y.mul(1.06).mul(pow(max(0.0, float(1.0).sub(uC.mul(uC))), 0.50)))
+            cp.y.add(cd.y.mul(float(0.64).add(pow(max(1e-5, float(1.0).sub(abs(uC))), 0.72).mul(0.42)))),
+            cp.y.add(cd.y.mul(1.06).mul(pow(max(1e-5, float(1.0).sub(uC.mul(uC))), 0.50)))
           );
           const yBase = cp.y.sub(lz.greaterThan(0.0).select(float(-0.14), float(0.85)));
           If(vPosMundo.y.greaterThanEqual(yBase).and(vPosMundo.y.lessThanEqual(yTecho)), () => { Discard(); });
@@ -800,8 +800,8 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
           const rawH = sub.equal(0).select(hPack.x, sub.equal(1).select(hPack.y, sub.equal(2).select(hPack.z, hPack.w)));
           const hCam = abs(rawH);
           const yT = rawH.lessThan(0.0).select(
-            cc.y.add(hCam.mul(float(0.66).add(pow(max(0.0, float(1.0).sub(uR)), 0.72).mul(0.40)))),
-            cc.y.add(hCam.mul(1.05).mul(pow(max(0.0, float(1.0).sub(uR.mul(uR))), 0.48)))
+            cc.y.add(hCam.mul(float(0.66).add(pow(max(1e-5, float(1.0).sub(uR)), 0.72).mul(0.40)))),
+            cc.y.add(hCam.mul(1.05).mul(pow(max(1e-5, float(1.0).sub(uR.mul(uR))), 0.48)))
           );
           If(vPosMundo.y.greaterThanEqual(cc.y.sub(0.85)).and(vPosMundo.y.lessThanEqual(yT)), () => { Discard(); });
         });
@@ -1226,7 +1226,7 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
       const fLejosH = smoothstep(72.0, 310.0, dCamB);
       const altHorizH = smoothstep(3.0, 52.0, vPosMundo.y.sub(u.uBaseAltura));
       const brumaHorizH = clamp(
-        pow(fLejosH, 1.15).mul(float(0.42).add(altHorizH.mul(0.36)))
+        pow(max(fLejosH, 1e-5), 1.15).mul(float(0.42).add(altHorizH.mul(0.36)))
           .mul(smoothstep(0.0, 0.38, u.uNeblinaCalida))
           .mul(float(0.62).add(u.uNeblinaCalida.mul(0.38))),
         0.0, 0.78
@@ -1518,7 +1518,7 @@ export function materialFormacionAcantilado(terrenoMat, estilo, capaDefecto) {
       const fLejosH = smoothstep(72.0, 310.0, dCamB);
       const altHorizH = smoothstep(3.0, 52.0, vPosMundo.y.sub(srcU.uBaseAltura));
       const brumaHorizH = clamp(
-        pow(fLejosH, 1.15).mul(float(0.42).add(altHorizH.mul(0.36)))
+        pow(max(fLejosH, 1e-5), 1.15).mul(float(0.42).add(altHorizH.mul(0.36)))
           .mul(smoothstep(0.0, 0.38, srcU.uNeblinaCalida))
           .mul(float(0.62).add(srcU.uNeblinaCalida.mul(0.38))),
         0.0, 0.78

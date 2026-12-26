@@ -78,9 +78,10 @@ export function materialAgua(opts) {
   const aProf = attribute('aProf', 'float');
   const aOrilla = attribute('aOrilla', 'float');
   const aRapido = attribute('aRapido', 'float');
-  const vProf = varying(aProf, 'vAguaProf');
-  const vOrilla = varying(aOrilla, 'vAguaOrilla');
-  const vRapido = varying(aRapido, 'vAguaRapido');
+  const vAguaAtr = varying(vec3(aProf, aOrilla, aRapido), 'vAguaAtr');
+  const vProf = vAguaAtr.x;
+  const vOrilla = vAguaAtr.y;
+  const vRapido = vAguaAtr.z;
   const vTinte = conUnion ? varying(attribute('aTinte', 'vec3'), 'vAguaTinte') : vec3(0.0);
   const vUnion = conUnion ? varying(attribute('aUnion', 'vec2').mul(uUnion), 'vAguaUnion') : vec2(0.0);
   const vVaiven = varying(

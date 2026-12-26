@@ -20,6 +20,8 @@ function foto(carpeta, cual, color) {
 }
 
 const DUMMY_TEX = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+DUMMY_TEX.minFilter = DUMMY_TEX.magFilter = THREE.LinearFilter;
+DUMMY_TEX.generateMipmaps = false;
 DUMMY_TEX.needsUpdate = true;
 
 function hash3TSL(p) {

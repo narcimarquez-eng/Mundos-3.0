@@ -224,6 +224,7 @@ export async function createSquall(renderer){
   function prepare(){
     const quad=new PlaneGeometry(1,1);
     const g=new InstancedBufferGeometry();
+    g.instanceCount=0;
     g.setAttribute('position',quad.attributes.position);
     g.setAttribute('uv',quad.attributes.uv);
     g.setIndex(quad.index);

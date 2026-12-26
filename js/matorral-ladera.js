@@ -82,7 +82,7 @@ function geometriaMatorral() {
     }
     idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
   }
-  const g = new THREE.InstancedBufferGeometry();
+  const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
   g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));

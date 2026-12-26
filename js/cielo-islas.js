@@ -48,10 +48,11 @@ const estrellasNoche = Fn(([d, t, noche]) => {
 export class CieloIslasPBR {
   constructor(ruta) {
     this.ruta = (ruta || 'assets/cielos/') + 'islas/';
-    const neutro = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1); neutro.needsUpdate = true;
-    const blanco = new THREE.DataTexture(new Uint8Array([220, 220, 220, 255]), 1, 1); blanco.needsUpdate = true;
-    const negro = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1); negro.needsUpdate = true;
+    const neutro = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1); neutro.minFilter = neutro.magFilter = THREE.LinearFilter; neutro.generateMipmaps = false; neutro.needsUpdate = true;
+    const blanco = new THREE.DataTexture(new Uint8Array([220, 220, 220, 255]), 1, 1); blanco.minFilter = blanco.magFilter = THREE.LinearFilter; blanco.generateMipmaps = false; blanco.needsUpdate = true;
+    const negro = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1); negro.minFilter = negro.magFilter = THREE.LinearFilter; negro.generateMipmaps = false; negro.needsUpdate = true;
     const cieloDef = new THREE.DataTexture(new Uint8Array([120, 175, 215, 255]), 1, 1);
+    cieloDef.minFilter = cieloDef.magFilter = THREE.LinearFilter; cieloDef.generateMipmaps = false;
     cieloDef.colorSpace = THREE.SRGBColorSpace; cieloDef.needsUpdate = true;
 
     const u = {

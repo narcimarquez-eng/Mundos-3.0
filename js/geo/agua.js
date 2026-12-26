@@ -336,6 +336,8 @@ function crearMaterialCascada(opts) {
     ? def.alfa * 0.68
     : (capaInterna ? def.alfa * 0.58 : def.alfa);
   const _texDummyAgua = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+  _texDummyAgua.minFilter = _texDummyAgua.magFilter = THREE.LinearFilter;
+  _texDummyAgua.generateMipmaps = false;
   _texDummyAgua.needsUpdate = true;
   const uTiempoRef = tiempoUniform || { value: 0 };
   const uTiempo = uTiempoRef.isNode ? uTiempoRef : uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);
@@ -547,6 +549,8 @@ function crearMaterialPozaEspuma(colorHex, estiloAgua, tiempoUniform, aguaPolyHa
   const colEsp = new THREE.Color(def.espuma);
   const texInicial = texturaAguaCascada(estiloAgua);
   const _texDummyPoza = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+  _texDummyPoza.minFilter = _texDummyPoza.magFilter = THREE.LinearFilter;
+  _texDummyPoza.generateMipmaps = false;
   _texDummyPoza.needsUpdate = true;
   const uTiempoRef = tiempoUniform || { value: 0 };
   const uTiempo = uTiempoRef.isNode ? uTiempoRef : uniform(uTiempoRef.value || 0).onFrameUpdate(() => uTiempoRef.value || 0);

@@ -42,7 +42,7 @@ const overlaySplit = crearOverlayComparador(lienzo, (activo, split) => {
 
 const selPackPbr = $('sel-pack-pbr');
 if (selPackPbr) {
-  selPackPbr.innerHTML = BIOMAS_PBR.map(b => `<option value="${b.id}">${b.nombre}</option>`).join('');
+  selPackPbr.innerHTML = BIOMAS_PBR.map(([id, nombre]) => `<option value="${id}">${nombre}</option>`).join('');
 }
 
 function sincronizarUIFoto() {

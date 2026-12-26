@@ -2366,7 +2366,7 @@ function panelEscenario() {
   const foto = escena.getFotorrealismo();
   const todoFoto = esTodoFotorrealista(foto), sinFoto = esSinRealismo(foto);
   const perfilesOpts = Object.values(PERFILES_RENDIMIENTO).map(p => [p.id, p.nombre]);
-  const packsOpts = BIOMAS_PBR.map(b => [b.id, b.nombre]);
+  const packsOpts = BIOMAS_PBR.map(([id, nombre]) => [id, nombre]);
   cuerpo.append(titulo('Fotorrealismo (5 pilares)'),
     botones(
       boton('⬜ Sin Realismo', () => { escena.setModoFotorrealismo(false); renderPanel(); programarGuardado(); }, sinFoto ? 'activa' : '', 'Desactiva los 5 pilares para comparar'),

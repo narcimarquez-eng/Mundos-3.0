@@ -716,7 +716,7 @@
 
     const selPfPack = document.getElementById('sel-pf-pack');
     if (selPfPack) {
-      selPfPack.innerHTML = BIOMAS_PBR.map(b => `<option value="${b.id}">${b.nombre}</option>`).join('');
+      selPfPack.innerHTML = BIOMAS_PBR.map(([id, nombre]) => `<option value="${id}">${nombre}</option>`).join('');
     }
 
     // Materiales Base con Relieve (Bump Mapping)

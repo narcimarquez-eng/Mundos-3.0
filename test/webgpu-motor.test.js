@@ -226,6 +226,7 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
     const c1 = crearCtx(), c2 = crearCtx();
     const matT1 = S.materialTerreno(c1.suelos, c1.mezcla, c1.esc, { calidad: 'media' });
     const matT2 = S.materialTerreno(c2.suelos, c2.mezcla, c2.esc, { calidad: 'media' });
+    const matM = S.materialTerreno(c1.suelos, c1.mezcla, c1.esc, { calidad: 'media', montes: true });
     const matF = S.materialFormacionAcantilado(matT1, 'granito_anguloso', 3);
     const matC = S.materialCamino(c1.suelos);
 
@@ -233,6 +234,7 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
     for (const [nombre, mesh] of [
       ['terreno1', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), matT1)],
       ['terreno2', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), matT2)],
+      ['montes', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), matM)],
       ['acantilado', new THREE.Mesh(new THREE.BoxGeometry(), matF)],
       ['camino', new THREE.Mesh(crearGeoCam(), matC)]
     ]) {
@@ -244,13 +246,22 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
     }
 
     const wgsl = shadersW.terreno1;
-    assert.ok(wgsl.length < 48000, `WGSL demasiado grande: ${wgsl.length} bytes`);
-    for (const fnName of ['hashSuelo', 'ruidoSuelo', 'fbmSuelo', 'escalaCapa', 'rupturaCapa']) {
+    assert.ok(wgsl.length < 48000, `terreno1 WGSL demasiado grande: ${wgsl.length} bytes`);
+    assert.ok(shadersW.montes.length < 44000, `montes WGSL demasiado grande: ${shadersW.montes.length} bytes`);
+    assert.ok(shadersW.acantilado.length < 32000, `acantilado WGSL demasiado grande: ${shadersW.acantilado.length} bytes`);
+    for (const fnName of ['hashSuelo', 'ruidoSuelo', 'escalaCapa', 'rupturaCapa', 'top2Paso', 'top2Grupo']) {
       assert.match(wgsl, new RegExp(`fn ${fnName}\\s*\\(`), `Falta función WGSL ${fnName}`);
     }
-    const loopMatch = wgsl.match(/for\s*\(\s*var\s+i\s*:\s*i32\s*=\s*0\s*;\s*i\s*<\s*24[\s\S]*?\n\t\}/);
-    assert.ok(loopMatch, 'No se encontró el bucle de 24 capas en WGSL');
-    assert.strictEqual(/dpd[xy]\(/.test(loopMatch[0]), false, 'No debe haber dpdx/dpdy dentro del bucle de 24 capas');
+    for (const nombre of ['terreno1', 'montes', 'acantilado']) {
+      const code = shadersW[nombre];
+      assert.strictEqual(/var<private>[^;\n]*array</.test(code), false, `${nombre}: no debe tener arrays var<private>`);
+      assert.strictEqual(/\b(?:var|let)\s+nodeVar\d+\s*:\s*array</.test(code), false, `${nombre}: no debe tener arrays locales nodeVar`);
+    }
+    assert.strictEqual(/\bdiscard\b/.test(shadersW.montes), false, 'montes no debe emitir discard para mantener Early-Z/LRZ');
+    assert.match(wgsl, /for\s*\(\s*var\s+k\s*:\s*i32\s*=\s*0\s*;\s*k\s*<\s*2\s*;/, 'Falta bucle top-2 (k < 2) en WGSL');
+    const forLoops = wgsl.match(/for\s*\([\s\S]*?\n\t\}/g) || [];
+    assert.ok(forLoops.length > 0, 'No se encontraron bucles for en WGSL');
+    assert.strictEqual(forLoops.some(l => /dpd[xy]\(/.test(l)), false, 'No debe haber dpdx/dpdy dentro de ningún bucle for');
 
     // Verificar GLSL en un proceso Node aislado (evita colisión de caché de FunctionNode entre WGSL y GLSL)
     // y compilar los 4 materiales seguidos sobre el mismo renderer para cazar regresiones de _functionNodeCache.

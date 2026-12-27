@@ -183,6 +183,20 @@ export async function crearMundo(opciones) {
       suscriptores.clear();
       observador.disconnect();
       if (orbita) orbita.dispose();
+      if (escena) {
+        if (escena.post && escena.post.dispose) try { escena.post.dispose(); } catch (e) { /* nada */ }
+        if (escena.marOceanico && escena.marOceanico.dispose) try { escena.marOceanico.dispose(); } catch (e) { /* nada */ }
+        if (escena.climaAW && escena.climaAW.desactivarCielo) try { escena.climaAW.desactivarCielo(); } catch (e) { /* nada */ }
+        if (escena.lagosWatery && escena.lagosWatery.dispose) try { escena.lagosWatery.dispose(); } catch (e) { /* nada */ }
+        if (escena.entornoAgua && escena.entornoAgua.dispose) try { escena.entornoAgua.dispose(); } catch (e) { /* nada */ }
+        if (escena.csm && escena.csm.luces) {
+          for (const l of escena.csm.luces) if (l.shadow && l.shadow.map) { l.shadow.map.dispose(); l.shadow.map = null; }
+        }
+        if (escena.pueblosVivos) {
+          for (const p of escena.pueblosVivos.values()) if (p && p.vida && p.vida.destruir) p.vida.destruir();
+          escena.pueblosVivos.clear();
+        }
+      }
       renderer.dispose();
       renderer.domElement.remove();
     }

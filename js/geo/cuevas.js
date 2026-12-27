@@ -1081,7 +1081,8 @@ function crearHierbasCueva(esp, columnasGeneradas, tunel, densidad, semilla, tie
   const eul = new THREE.Euler();
   const scV = new THREE.Vector3();
   const colV = new THREE.Color();
-  const aCellArr = mesh.geometry.attributes.aCell.array;
+  const aCellAttr = mesh.geometry.attributes.aCell;
+  const aCellArr = aCellAttr ? aCellAttr.array : null;
 
   for (let i = 0; i < insts.length; i++) {
     const it = insts[i];
@@ -1091,13 +1092,15 @@ function crearHierbasCueva(esp, columnasGeneradas, tunel, densidad, semilla, tie
     mesh.setMatrixAt(i, m4);
     colV.setRGB(it.r, it.g, it.b);
     mesh.setColorAt(i, colV);
-    aCellArr[i * 2] = it.cellIdx & 1;
-    aCellArr[i * 2 + 1] = it.cellIdx < 2 ? 1 : 0;
+    if (aCellArr) {
+      aCellArr[i * 2] = it.cellIdx & 1;
+      aCellArr[i * 2 + 1] = it.cellIdx < 2 ? 1 : 0;
+    }
   }
   mesh.count = insts.length;
   mesh.instanceMatrix.needsUpdate = true;
   if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-  mesh.geometry.attributes.aCell.needsUpdate = true;
+  if (aCellAttr) aCellAttr.needsUpdate = true;
   mesh.receiveShadow = true;
   mesh.frustumCulled = false;
   mesh.name = 'HierbasCueva';

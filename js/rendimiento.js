@@ -27,83 +27,118 @@ function aplicarNivel(escena, n) {
   if (escena.pradera && escena.pradera.setVisible) escena.pradera.setVisible(n.hierba);
 }
 
-async function probar(estado, clave) {
+async function entrarPantallaCompleta() {
+  try {
+    const d = document.documentElement;
+    if (document.fullscreenElement || document.webkitFullscreenElement) return true;
+    const pedir = d.requestFullscreen ? d.requestFullscreen({ navigationUI: 'hide' })
+      : (d.webkitRequestFullscreen ? d.webkitRequestFullscreen() : null);
+    if (pedir && typeof pedir.then === 'function') await pedir;
+    return !!(document.fullscreenElement || document.webkitFullscreenElement);
+  } catch (e) { return false; }
+}
+
+async function salirPantallaCompleta() {
+  try {
+    if (!document.fullscreenElement && !document.webkitFullscreenElement) return;
+    const salir = document.exitFullscreen ? document.exitFullscreen()
+      : (document.webkitExitFullscreen ? document.webkitExitFullscreen() : null);
+    if (salir && typeof salir.then === 'function') await salir;
+  } catch (e) { /* nada */ }
+}
+
+async function probar(estado, clave, esCancelada = () => false) {
   const n = NIVELES_PRUEBA[clave], paso = estado.niveles.indexOf(clave), t0 = performance.now();
   const decir = (t, f) => { $('aviso').textContent = t; $('barra').style.width = Math.round((paso + f) / estado.niveles.length * 100) + '%'; };
   ver('prueba'); decir(`${n.nombre}: cargando el mapa…`, 0.02);
-  let bloqueo = null;
-  try { bloqueo = await navigator.wakeLock.request('screen'); } catch (e) { /* que no se apague la pantalla, si se puede */ }
-  const mundo = await crearMundo({ contenedor: $('vista'), calidad: n.base, pradera: n.hierba });
-  mundo.dibujar = false;
-  let perdido = false;
-  mundo.renderer.domElement.addEventListener('webglcontextlost', () => { perdido = true; });
-  const prevLost = mundo.renderer.onDeviceLost;
-  mundo.renderer.onDeviceLost = info => {
-    perdido = true;
-    if (typeof prevLost === 'function') prevLost(info);
-  };
-  const m = estado.mapa;
-  if (m.id) {
-    const datos = await A.cargarEscenario(m.id);
-    if (!datos) throw new Error('No encuentro ese escenario en este navegador');
-    await mundo.cargarEscenario(JSON.stringify(datos));
-  } else await mundo.cargarBlueprint(m.ruta);
-  const esc = mundo.esc;
-  if (!n.aguaRealista) for (const el of esc.elementos) if (el.tipo === 'lago' && el.props) el.props.realista = false;
-  aplicarNivel(mundo.escena, n);
+  let bloqueo = null, mundo = null, alVisibilidad = null;
+  try {
+    try { bloqueo = await navigator.wakeLock.request('screen'); } catch (e) { /* que no se apague la pantalla, si se puede */ }
+    mundo = await crearMundo({ contenedor: $('vista'), calidad: n.base, pradera: n.hierba });
+    if (esCancelada()) return null;
+    mundo.dibujar = false;
+    let perdido = false;
+    mundo.renderer.domElement.addEventListener('webglcontextlost', () => { perdido = true; });
+    const prevLost = mundo.renderer.onDeviceLost;
+    mundo.renderer.onDeviceLost = info => {
+      perdido = true;
+      if (typeof prevLost === 'function') prevLost(info);
+    };
+    const m = estado.mapa;
+    if (m.id) {
+      const datos = await A.cargarEscenario(m.id);
+      if (!datos) throw new Error('No encuentro ese escenario en este navegador');
+      await mundo.cargarEscenario(JSON.stringify(datos));
+    } else await mundo.cargarBlueprint(m.ruta);
+    if (esCancelada()) return null;
+    const esc = mundo.esc;
+    if (!n.aguaRealista) for (const el of esc.elementos) if (el.tipo === 'lago' && el.props) el.props.realista = false;
+    aplicarNivel(mundo.escena, n);
 
-  const sitios = paradas(E, esc), cam = mundo.camara;
-  let altura = null;
-  const colocar = (s, seg) => {
-    const x = s.x + s.dir[0] * seg * 4.5, z = s.z + s.dir[1] * seg * 4.5, y = E.sueloEn(esc, x, z) + 2.6;
-    altura = altura == null || seg === 0 ? y : altura + (y - altura) * 0.15;
-    cam.position.set(x, altura, z);
-    cam.lookAt(s.mira[0], E.sueloEn(esc, s.mira[0], s.mira[1]) + 3.5, s.mira[1]);
-  };
-  colocar(sitios[0], 0);
-  decir(`${n.nombre}: preparando los gráficos…`, 0.1);
-  await mundo.preparar();
-  const carga = (performance.now() - t0) / 1000;
+    const sitios = paradas(E, esc), cam = mundo.camara;
+    let altura = null;
+    const colocar = (s, seg) => {
+      const x = s.x + s.dir[0] * seg * 4.5, z = s.z + s.dir[1] * seg * 4.5, y = E.sueloEn(esc, x, z) + 2.6;
+      altura = altura == null || seg === 0 ? y : altura + (y - altura) * 0.15;
+      cam.position.set(x, altura, z);
+      cam.lookAt(s.mira[0], E.sueloEn(esc, s.mira[0], s.mira[1]) + 3.5, s.mira[1]);
+    };
+    colocar(sitios[0], 0);
+    decir(`${n.nombre}: preparando los gráficos…`, 0.1);
+    await mundo.preparar();
+    if (esCancelada()) return null;
+    const carga = (performance.now() - t0) / 1000;
 
-  const ms = [], cpu = [], porSitio = sitios.map(() => []);
-  let sitio = 0, desde = 0, prev = 0, tCpu = 0, midiendo = false, oculta = false;
-  document.addEventListener('visibilitychange', () => { oculta = true; });
-  const dibujar = mundo.escena.render.bind(mundo.escena);
-  mundo.escena.render = c => { dibujar(c); if (midiendo && tCpu) cpu.push(performance.now() - tCpu); };
-  await new Promise((ok, mal) => {
-    let calentar = true;
-    const quitar = mundo.alFotograma(() => {
-      const t = performance.now(), dt = t - prev; prev = t;
-      if (perdido) { quitar(); return mal(new Error('perdido')); }
-      if (!desde) desde = t;
-      let seg = (t - desde) / 1000;
-      const dura = calentar ? Math.min(0.5, SEG) : SEG;
-      if (midiendo && !oculta && dt > 0) { ms.push(dt); porSitio[sitio].push(dt); }
-      oculta = false;
-      if (seg >= dura) {
-        sitio++; desde = t; seg = 0; midiendo = false;
-        if (sitio >= sitios.length) { if (!calentar) { quitar(); mundo.dibujar = false; return ok(); } calentar = false; sitio = 0; }
-      }
-      midiendo = !calentar && seg * 1000 >= DESCARTE;
-      colocar(sitios[sitio], calentar ? 0 : seg);
-      decir(calentar ? `${n.nombre}: calentando…` : `Midiendo en ${n.nombre}`, 0.2 + 0.8 * (calentar ? 0 : (sitio + seg / dura) / sitios.length));
-      tCpu = performance.now();
+    const ms = [], cpu = [], porSitio = sitios.map(() => []);
+    let sitio = 0, desde = 0, prev = 0, tCpu = 0, midiendo = false, oculta = false;
+    alVisibilidad = () => { oculta = true; };
+    document.addEventListener('visibilitychange', alVisibilidad);
+    const dibujar = mundo.escena.render.bind(mundo.escena);
+    mundo.escena.render = c => { dibujar(c); if (midiendo && tCpu) cpu.push(performance.now() - tCpu); };
+    await new Promise((ok, mal) => {
+      let calentar = true;
+      const quitar = mundo.alFotograma(() => {
+        const t = performance.now(), dt = t - prev; prev = t;
+        if (esCancelada()) { quitar(); mundo.dibujar = false; return ok(); }
+        if (perdido) { quitar(); return mal(new Error('perdido')); }
+        if (!desde) desde = t;
+        let seg = (t - desde) / 1000;
+        const dura = calentar ? Math.min(0.5, SEG) : SEG;
+        if (midiendo && !oculta && dt > 0) { ms.push(dt); porSitio[sitio].push(dt); }
+        oculta = false;
+        if (seg >= dura) {
+          sitio++; desde = t; seg = 0; midiendo = false;
+          if (sitio >= sitios.length) { if (!calentar) { quitar(); mundo.dibujar = false; return ok(); } calentar = false; sitio = 0; }
+        }
+        midiendo = !calentar && seg * 1000 >= DESCARTE;
+        colocar(sitios[sitio], calentar ? 0 : seg);
+        decir(calentar ? `${n.nombre}: calentando…` : `Midiendo en ${n.nombre}`, 0.2 + 0.8 * (calentar ? 0 : (sitio + seg / dura) / sitios.length));
+        tCpu = performance.now();
+      });
+      desde = 0; mundo.dibujar = true;
     });
-    desde = 0; mundo.dibujar = true;
-  });
-  const desglose = clave === 'media' && ms.length ? await desglosar(mundo, () => colocar(sitios[0], 0), sitios[0].nombre, () => decir(`${n.nombre}: midiendo qué pesa más…`, 1)) : null;
-  if (bloqueo) bloqueo.release().catch(() => {});
-  const r = resumir(ms, cpu);
-  if (!r) throw new Error('No se ha podido medir: ¿se ha ocultado la página?');
-  const c = mundo.renderer.domElement;
-  estado.equipo = equipo(mundo.renderer);
-  r.lugares = porSitio.map((l, i) => ({ nombre: sitios[i].nombre, ...resumir(l) })).filter(l => l.fps).map(({ nombre, fps, fpsPeor }) => ({ nombre, fps, fpsPeor }));
-  return Object.assign(r, { carga, carga3d: mundo.escena.tiemposPreparar, desglose, ancho: c.width, alto: c.height });
+    if (esCancelada()) return null;
+    const desglose = clave === 'media' && ms.length
+      ? await desglosar(mundo, () => colocar(sitios[0], 0), sitios[0].nombre, () => decir(`${n.nombre}: midiendo qué pesa más…`, 1), esCancelada)
+      : null;
+    if (esCancelada()) return null;
+    const r = resumir(ms, cpu);
+    if (!r) throw new Error('No se ha podido medir: ¿se ha ocultado la página?');
+    const c = mundo.renderer.domElement;
+    estado.equipo = equipo(mundo.renderer);
+    r.lugares = porSitio.map((l, i) => ({ nombre: sitios[i].nombre, ...resumir(l) })).filter(l => l.fps).map(({ nombre, fps, fpsPeor }) => ({ nombre, fps, fpsPeor }));
+    return Object.assign(r, { carga, carga3d: mundo.escena.tiemposPreparar, desglose, ancho: c.width, alto: c.height });
+  } finally {
+    if (alVisibilidad) document.removeEventListener('visibilitychange', alVisibilidad);
+    if (bloqueo) bloqueo.release().catch(() => {});
+    if (mundo) try { mundo.destruir(); } catch (e) { /* nada */ }
+    $('vista').textContent = '';
+  }
 }
 
 // Quieto en el primer lugar, quita una cosa cada vez y mide el fotograma: lo que baja es lo que cuesta. Una pantalla de
 // 60 Hz no baja de 16,7 ms, así que solo dice algo si el equipo va justo
-async function desglosar(mundo, colocar, lugar, decir) {
+async function desglosar(mundo, colocar, lugar, decir, esCancelada = () => false) {
   const e = mundo.escena, r = mundo.renderer, pr = r.getPixelRatio(), dura = Math.min(1500, SEG * 375), sal = [];
   const pueblos = e.esc.elementos.filter(q => q.tipo === 'pueblo').map(q => e.objetos.get(q.id)).filter(Boolean);
   const bloomActivo = !!(e.post && e.post.o && e.post.o.bloom);
@@ -118,12 +153,14 @@ async function desglosar(mundo, colocar, lugar, decir) {
   };
   decir();
   for (const nombre of DESGLOSE) {
+    if (esCancelada()) break;
     if (nombre === 'pueblo' && !pueblos.length || nombre === 'efectos' && !bloomActivo) continue;
     if (poner[nombre]) poner[nombre](false);
     const v = [];
     await new Promise(ok => {
       let t0 = 0, prev = 0;
       const quitar = mundo.alFotograma(() => {
+        if (esCancelada()) { quitar(); ok(); return; }
         const t = performance.now();
         colocar();
         if (!t0) t0 = t; else if (t - t0 > dura * 0.3) v.push(t - prev);
@@ -146,6 +183,7 @@ function terminar(estado) {
 }
 
 function mostrar(estado) {
+  salirPantallaCompleta();
   ver('resultado');
   const res = estado.resultados, r = recomendar(res);
   $('veredicto').textContent = r.titulo; $('veredicto').className = r.estado;
@@ -176,34 +214,57 @@ async function rellenarMapas() {
   try { for (const e of await A.listar()) { const o = pon('id:' + e.id, `Tuyo: ${e.nombre || e.id}`); if (e.id === qs.get('id')) o.selected = true; } } catch (e) { /* sin almacén: solo los del proyecto */ }
 }
 
+async function ejecutarPruebas(estado) {
+  let cancelada = false;
+  $('parar').onclick = async () => {
+    cancelada = true;
+    guardar(null);
+    await salirPantallaCompleta();
+    location.reload();
+  };
+  while (estado.siguiente && !cancelada) {
+    const clave = estado.enCurso = estado.siguiente;
+    guardar(estado);
+    let r;
+    try { r = await probar(estado, clave, () => cancelada); }
+    catch (e) { console.error(e); r = { fallo: e.message === 'perdido' ? 'La gráfica se quedó sin memoria' : e.message || 'Ha fallado' }; }
+    if (cancelada || !leer()) return;
+    estado.resultados[clave] = r;
+    estado.enCurso = null;
+    estado.siguiente = (seguir(r) && estado.niveles[estado.niveles.indexOf(clave) + 1]) || null;
+    guardar(estado);
+    if (estado.siguiente) await espera(150);
+  }
+  if (cancelada || !leer()) return;
+  terminar(estado);
+  guardar(estado);
+  await salirPantallaCompleta();
+  mostrar(estado);
+}
+
 async function arrancar() {
   const estado = leer();
   if (!estado) {
-    $('empezar').onclick = () => {
+    $('empezar').onclick = async () => {
       const o = $('mapa').selectedOptions[0], [tipo, ...v] = o.value.split(':'), valor = v.join(':');
-      guardar({ mapa: { nombre: o.textContent, [tipo === 'id' ? 'id' : 'ruta']: valor }, niveles: ORDEN, siguiente: ORDEN[0], resultados: {} });
-      location.reload();
+      const nuevo = { mapa: { nombre: o.textContent, [tipo === 'id' ? 'id' : 'ruta']: valor }, niveles: ORDEN, siguiente: ORDEN[0], resultados: {} };
+      guardar(nuevo);
+      await entrarPantallaCompleta();
+      await espera(180);
+      await ejecutarPruebas(nuevo);
     };
     ver('inicio');
     await rellenarMapas();
     return;
   }
   // La página se cerró o se recargó sola mientras medía: esa calidad no la aguanta
-  if (estado.enCurso) { estado.resultados[estado.enCurso] = { fallo: 'El navegador se cerró o se recargó a mitad' }; estado.enCurso = estado.siguiente = null; terminar(estado); guardar(estado); }
+  if (estado.enCurso) {
+    estado.resultados[estado.enCurso] = { fallo: 'El navegador se cerró o se recargó a mitad' };
+    estado.enCurso = estado.siguiente = null;
+    terminar(estado);
+    guardar(estado);
+  }
   if (!estado.siguiente) { mostrar(estado); return; }
-  const clave = estado.enCurso = estado.siguiente;
-  guardar(estado);
-  $('parar').onclick = () => { guardar(null); location.reload(); };
-  let r;
-  try { r = await probar(estado, clave); }
-  catch (e) { console.error(e); r = { fallo: e.message === 'perdido' ? 'La gráfica se quedó sin memoria' : e.message || 'Ha fallado' }; }
-  if (!leer()) return; // cancelada
-  estado.resultados[clave] = r;
-  estado.enCurso = null;
-  estado.siguiente = (seguir(r) && estado.niveles[estado.niveles.indexOf(clave) + 1]) || null;
-  if (!estado.siguiente) terminar(estado);
-  guardar(estado);
-  await espera(150);
-  location.reload();
+  await ejecutarPruebas(estado);
 }
 arrancar();

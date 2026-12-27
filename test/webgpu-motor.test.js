@@ -414,4 +414,8 @@ test('guardias de sombras WebGPU, pradera media y SSAO prePass en código fuente
 
   const postSrc = fs.readFileSync(path.join(RAIZ, 'js/postprocesado.js'), 'utf8');
   assert.match(postSrc, /this\.prePass\.setResolutionScale\(escalaSsao\)/, 'SSAO prePass debe escalarse a la resolución de SSAO');
+
+  const cuevasSrc = fs.readFileSync(path.join(RAIZ, 'js/geo/cuevas.js'), 'utf8');
+  assert.match(cuevasSrc, /const aCellAttr = mesh\.geometry\.attributes\.aCell;\s*\n\s*const aCellArr = aCellAttr \? aCellAttr\.array : null;/, 'cuevas.js debe comprobar si existe aCell');
+  assert.match(cuevasSrc, /if \(aCellAttr\) aCellAttr\.needsUpdate = true;/, 'cuevas.js debe proteger aCell.needsUpdate');
 });

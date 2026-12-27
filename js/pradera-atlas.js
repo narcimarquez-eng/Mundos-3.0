@@ -1747,20 +1747,27 @@
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
     geo.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3));
-    geo.setAttribute('uv', new THREE.Float32BufferAttribute(U, 2));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(C, 3));
     geo.setAttribute('aBlade', new THREE.Float32BufferAttribute(B, 2));
-    // Hacia dónde se ensancha cada vértice: de cerca la brizna es fina y a lo lejos se engorda para que no parpadee
-    const lat = new Float32Array(P.length / 3 * 2), l = B.lat || [];
-    for (let i = 0; i < l.length; i += 3) { lat[l[i] * 2] = l[i + 1]; lat[l[i] * 2 + 1] = l[i + 2]; }
-    geo.setAttribute('aLat', new THREE.BufferAttribute(lat, 2));
-    // Raíz de cada brizna (los vértices de una brizna comparten fase): el shader la gira y estira alrededor de ella
-    const raices = new Map(), raiz = new Float32Array(P.length / 3 * 2);
-    for (let i = 0; i < P.length / 3; i++) if (B[i * 2] === 0 && !raices.has(B[i * 2 + 1])) raices.set(B[i * 2 + 1], [P[i * 3], P[i * 3 + 2]]);
-    for (let i = 0; i < P.length / 3; i++) { const r = raices.get(B[i * 2 + 1]) || [P[i * 3], P[i * 3 + 2]]; raiz[i * 2] = r[0]; raiz[i * 2 + 1] = r[1]; }
-    geo.setAttribute('aRaiz', new THREE.BufferAttribute(raiz, 2));
+    // Empaquetado aLat (xy) + aRaiz (zw) en un único vec4 para mantener ≤ 8 vertex buffers en WebGPU (5 + 2 de instancia = 7)
+    const nVert = P.length / 3;
+    const latRaiz = new Float32Array(nVert * 4);
+    const l = B.lat || [];
+    for (let i = 0; i < l.length; i += 3) {
+      const o = l[i] * 4;
+      latRaiz[o] = l[i + 1];
+      latRaiz[o + 1] = l[i + 2];
+    }
+    const raices = new Map();
+    for (let i = 0; i < nVert; i++) if (B[i * 2] === 0 && !raices.has(B[i * 2 + 1])) raices.set(B[i * 2 + 1], [P[i * 3], P[i * 3 + 2]]);
+    for (let i = 0; i < nVert; i++) {
+      const r = raices.get(B[i * 2 + 1]) || [P[i * 3], P[i * 3 + 2]];
+      const o = i * 4;
+      latRaiz[o + 2] = r[0];
+      latRaiz[o + 3] = r[1];
+    }
+    geo.setAttribute('aLatRaiz', new THREE.BufferAttribute(latRaiz, 4));
     geo.setIndex(I);
-    geo.setAttribute('aCell', new THREE.InstancedBufferAttribute(new Float32Array(maxInstancias * 2), 2));
     geo.computeBoundingSphere();
     return geo;
   }
@@ -2273,11 +2280,12 @@
         const c = fract(sin(dot(i.add(vec2(0.0, 1.0)), vec2(127.1, 311.7))).mul(43758.5453));
         const d = fract(sin(dot(i.add(vec2(1.0, 1.0)), vec2(127.1, 311.7))).mul(43758.5453));
         return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-      });
+      }).setLayout({ name: 'ruidoPrad', type: 'float', inputs: [{ name: 'p', type: 'vec2' }] });
 
       const aBlade = esGeo3D ? attribute('aBlade', 'vec2') : null;
-      const aLat = esGeo3D ? attribute('aLat', 'vec2') : null;
-      const aRaiz = esGeo3D ? attribute('aRaiz', 'vec2') : null;
+      const aLatRaiz = esGeo3D ? attribute('aLatRaiz', 'vec4') : null;
+      const aLat = aLatRaiz ? aLatRaiz.xy : null;
+      const aRaiz = aLatRaiz ? aLatRaiz.zw : null;
       const aCell = esGeo3D ? null : attribute('aCell', 'vec2');
 
       const _refInst = referenceAttribute('instanceMatrix', 'mat4');

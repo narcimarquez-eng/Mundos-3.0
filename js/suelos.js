@@ -537,55 +537,67 @@ export function actualizarMezcla(mezcla, esc, reg, rango) {
 const MuestraTSL = struct({ ch: 'vec4', np: 'vec4' });
 const TerrenoOutTSL = struct({ col: 'vec3', nPert: 'vec3', nTri: 'vec3', rough: 'float', mojado: 'float' });
 const CaminoOutTSL = struct({ col: 'vec3', alfa: 'float', nPert: 'vec2', rough: 'float', pesoTierra: 'float', charco: 'float' });
-const RupturaTSL = struct({ uv2: 'vec2', peso: 'float' });
 
 const GIRO_SUELO = mat2(0.8, -0.6, 0.6, 0.8);
 const GIRO_INV_SUELO = mat2(0.8, 0.6, -0.6, 0.8);
 
-function crearHelpersSuelo(uCapasNode, uCapasNormNode, uRuidoNode) {
-  const ruidoSuelo = Fn(([p]) => {
-    const i = floor(p);
-    const f = p.sub(i).toVar();
-    f.assign(f.mul(f).mul(float(3.0).sub(f.mul(2.0))));
-    const ic = ivec2(i.x.toInt(), i.y.toInt()).bitAnd(255);
-    const h = uRuidoNode.load(ic);
-    return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);
-  });
+// Funciones puras a nivel de módulo: Three.js r187 cachea fn.code por (backend, shaderNode) en _functionNodeCache,
+// así que solo los helpers sin uniforms/texturas capturados pueden llevar .setLayout() sin provocar nodeUniformN sin declarar.
+const hashSuelo = Fn(([pIn]) => {
+  const p = fract(pIn.mul(vec2(0.1031, 0.1030))).toVar();
+  const p3 = vec3(p.x, p.y, p.x).toVar();
+  p3.addAssign(dot(p3, p3.yzx.add(33.33)));
+  return fract(p3.x.add(p3.y).mul(p3.z));
+}).setLayout({ name: 'hashSuelo', type: 'float', inputs: [{ name: 'pIn', type: 'vec2' }] });
 
-  const pendienteRuido = Fn(([p]) => {
-    const i = floor(p);
-    const f = p.sub(i);
-    const s = f.mul(f).mul(float(3.0).sub(f.mul(2.0)));
-    const d = f.mul(6.0).mul(float(1.0).sub(f));
-    const ic = ivec2(i.x.toInt(), i.y.toInt()).bitAnd(255);
-    const h = uRuidoNode.load(ic);
-    return d.mul(vec2(mix(h.y.sub(h.x), h.w.sub(h.z), s.y), mix(h.z.sub(h.x), h.w.sub(h.y), s.x)));
-  });
+const ruidoSuelo = Fn(([p]) => {
+  const i = floor(p);
+  const f = p.sub(i).toVar();
+  f.assign(f.mul(f).mul(float(3.0).sub(f.mul(2.0))));
+  const a = hashSuelo(i);
+  const b = hashSuelo(i.add(vec2(1.0, 0.0)));
+  const c = hashSuelo(i.add(vec2(0.0, 1.0)));
+  const d = hashSuelo(i.add(vec2(1.0, 1.0)));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}).setLayout({ name: 'ruidoSuelo', type: 'float', inputs: [{ name: 'p', type: 'vec2' }] });
 
-  const fbmSuelo = Fn(([p]) => {
-    return ruidoSuelo(p).mul(0.62).add(ruidoSuelo(p.mul(2.13).add(vec2(7.3, 13.1))).mul(0.38));
-  });
+const pendienteRuido = Fn(([p]) => {
+  const i = floor(p);
+  const f = p.sub(i);
+  const s = f.mul(f).mul(float(3.0).sub(f.mul(2.0)));
+  const d = f.mul(6.0).mul(float(1.0).sub(f));
+  const a = hashSuelo(i);
+  const b = hashSuelo(i.add(vec2(1.0, 0.0)));
+  const c = hashSuelo(i.add(vec2(0.0, 1.0)));
+  const e = hashSuelo(i.add(vec2(1.0, 1.0)));
+  return d.mul(vec2(mix(b.sub(a), e.sub(c), s.y), mix(c.sub(a), e.sub(b), s.x)));
+}).setLayout({ name: 'pendienteRuido', type: 'vec2', inputs: [{ name: 'p', type: 'vec2' }] });
 
-  const escalaCapa = Fn(([capa]) => {
-    const r = float(1.0).toVar();
-    If(capa.lessThan(0.5), () => { r.assign(2.6); })
-      .ElseIf(capa.lessThan(2.5).or(abs(capa.sub(9.0)).lessThan(0.5)).or(abs(capa.sub(14.0)).lessThan(0.5)), () => { r.assign(2.0); })
-      .ElseIf(abs(capa.sub(13.0)).lessThan(0.5), () => { r.assign(3.4); })
-      .ElseIf(abs(capa.sub(8.0)).lessThan(0.5), () => { r.assign(1.33); })
-      .ElseIf(abs(capa.sub(12.0)).lessThan(0.5), () => { r.assign(1.6); });
-    return r;
-  });
+const fbmSuelo = Fn(([p]) => {
+  return ruidoSuelo(p).mul(0.62).add(ruidoSuelo(p.mul(2.13).add(vec2(7.3, 13.1))).mul(0.38));
+}).setLayout({ name: 'fbmSuelo', type: 'float', inputs: [{ name: 'p', type: 'vec2' }] });
 
-  const rupturaCapa = Fn(([uvIn]) => {
-    const warp = vec2(
-      ruidoSuelo(uvIn.mul(0.19).add(3.1)),
-      ruidoSuelo(uvIn.mul(0.19).sub(8.7))
-    ).sub(0.5).mul(0.42);
-    const uv2 = GIRO_SUELO.mul(uvIn.mul(0.31).add(warp)).add(vec2(0.37, 0.19));
-    const peso = mix(0.16, 0.84, smoothstep(0.18, 0.82, fbmSuelo(uvIn.mul(0.22).add(vec2(5.4, -2.9)))));
-    return RupturaTSL(uv2, peso);
-  });
+const escalaCapa = Fn(([capa]) => {
+  const r = float(1.0).toVar();
+  If(capa.lessThan(0.5), () => { r.assign(2.6); })
+    .ElseIf(capa.lessThan(2.5).or(abs(capa.sub(9.0)).lessThan(0.5)).or(abs(capa.sub(14.0)).lessThan(0.5)), () => { r.assign(2.0); })
+    .ElseIf(abs(capa.sub(13.0)).lessThan(0.5), () => { r.assign(3.4); })
+    .ElseIf(abs(capa.sub(8.0)).lessThan(0.5), () => { r.assign(1.33); })
+    .ElseIf(abs(capa.sub(12.0)).lessThan(0.5), () => { r.assign(1.6); });
+  return r;
+}).setLayout({ name: 'escalaCapa', type: 'float', inputs: [{ name: 'capa', type: 'float' }] });
 
+const rupturaCapa = Fn(([uvIn]) => {
+  const warp = vec2(
+    ruidoSuelo(uvIn.mul(0.19).add(3.1)),
+    ruidoSuelo(uvIn.mul(0.19).sub(8.7))
+  ).sub(0.5).mul(0.42);
+  const uv2 = GIRO_SUELO.mul(uvIn.mul(0.31).add(warp)).add(vec2(0.37, 0.19));
+  const peso = mix(0.16, 0.84, smoothstep(0.18, 0.82, fbmSuelo(uvIn.mul(0.22).add(vec2(5.4, -2.9)))));
+  return vec3(uv2, peso);
+}).setLayout({ name: 'rupturaCapa', type: 'vec3', inputs: [{ name: 'uvIn', type: 'vec2' }] });
+
+function crearHelpersSuelo(uCapasNode, uCapasNormNode, _uRuidoNode) {
   const sampleCapasGrad = (texArr, uvCoord, capa, dx, dy) =>
     texArr.sample(uvCoord).depth(capa).grad(dx, dy);
 
@@ -597,8 +609,8 @@ function crearHelpersSuelo(uCapasNode, uCapasNormNode, uRuidoNode) {
     const a = sampleCapasGrad(uCapasNode, uvS, capa, dx, dy).toVar();
     If(ruptura.greaterThanEqual(0.5), () => {
       const rup = rupturaCapa(uvS);
-      const a2 = sampleCapasGrad(uCapasNode, rup.get('uv2'), capa, GIRO_SUELO.mul(dx).mul(0.31), GIRO_SUELO.mul(dy).mul(0.31));
-      a.assign(mix(a, a2, rup.get('peso')));
+      const a2 = sampleCapasGrad(uCapasNode, rup.xy, capa, GIRO_SUELO.mul(dx).mul(0.31), GIRO_SUELO.mul(dy).mul(0.31));
+      a.assign(mix(a, a2, rup.z));
     });
     return vec4(aLinealTSL(a.rgb), a.a);
   });
@@ -629,8 +641,8 @@ function crearHelpersSuelo(uCapasNode, uCapasNormNode, uRuidoNode) {
     });
     If(ruptura.greaterThanEqual(0.5), () => {
       const rup = rupturaCapa(uvS);
-      const uv2 = rup.get('uv2').toVar();
-      const peso = rup.get('peso').toVar();
+      const uv2 = rup.xy.toVar();
+      const peso = rup.z.toVar();
       const g = max(sqrt(lx.mul(ly)), mayor.mul(0.5)).mul(0.31).toVar();
       If(abs(capa.sub(13.0)).lessThan(0.5), () => {
         uv2.assign(GIRO_SUELO.mul(uvS).mul(0.83).add(vec2(0.37, 0.19)));
@@ -818,11 +830,10 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
     const nTri = normalize(mix(nW, nGeo, usarGeo));
     const triRaw = pow(abs(nTri), vec3(6.0));
     const tri = triRaw.div(max(1e-4, triRaw.x.add(triRaw.y).add(triRaw.z))).toVar();
-    if (baja) {
-      If(tri.y.greaterThan(0.72), () => { tri.assign(vec3(0.0, 1.0, 0.0)); })
-        .ElseIf(tri.x.greaterThan(0.72), () => { tri.assign(vec3(1.0, 0.0, 0.0)); })
-        .ElseIf(tri.z.greaterThan(0.72), () => { tri.assign(vec3(0.0, 0.0, 1.0)); });
-    }
+    const snapTri = baja ? 0.72 : 0.88;
+    If(tri.y.greaterThan(snapTri), () => { tri.assign(vec3(0.0, 1.0, 0.0)); })
+      .ElseIf(tri.x.greaterThan(snapTri), () => { tri.assign(vec3(1.0, 0.0, 0.0)); })
+      .ElseIf(tri.z.greaterThan(snapTri), () => { tri.assign(vec3(0.0, 0.0, 1.0)); });
     const pared = smoothstep(0.35, 0.68, float(1.0).sub(abs(nTri.y)));
 
     const q = vPosMundo.xz;
@@ -867,13 +878,13 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
       for (const idx of [0, 1, 9]) pesos.element(idx).mulAssign(escP);
     });
 
-    const uvY = q.div(u.uEscala);
-    const escPared = u.uEscala.mul(1.15);
-    const uvX = vPosMundo.zy.div(escPared);
-    const uvZ = vPosMundo.xy.div(escPared);
-    const dxY = dFdx(uvY), dyY = dFdy(uvY);
-    const dxX = dFdx(uvX), dyX = dFdy(uvX);
-    const dxZ = dFdx(uvZ), dyZ = dFdy(uvZ);
+    const uvY = q.div(u.uEscala).toConst();
+    const escPared = u.uEscala.mul(1.15).toConst();
+    const uvX = vPosMundo.zy.div(escPared).toConst();
+    const uvZ = vPosMundo.xy.div(escPared).toConst();
+    const dxY = dFdx(uvY).toConst(), dyY = dFdy(uvY).toConst();
+    const dxX = dFdx(uvX).toConst(), dyX = dFdy(uvX).toConst();
+    const dxZ = dFdx(uvZ).toConst(), dyZ = dFdy(uvZ).toConst();
 
     const accCol = vec3(0.0).toVar();
     const accNorm = vec3(0.0).toVar();
@@ -886,15 +897,15 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
     const wMuestras = array([float(0.0), float(0.0), float(0.0), float(0.0)]).toVar();
     const nActivas = int(0).toVar();
 
-    const TRI_MIN = baja ? 0.08 : 0.02;
-    const W_MIN = baja ? 0.04 : 0.015;
-    const conRelieve = baja ? float(0.0) : u.uPbrActivo.greaterThan(0.5).select(float(1.0), float(0.0));
-    const profundidad = mix(0.65, 0.16, u.uPbrActivo);
+    const TRI_MIN = baja ? 0.08 : 0.06;
+    const W_MIN = baja ? 0.04 : 0.025;
+    const conRelieve = (baja ? float(0.0) : u.uPbrActivo.greaterThan(0.5).select(float(1.0), float(0.0))).toConst();
+    const profundidad = mix(0.65, 0.16, u.uPbrActivo).toConst();
     const wMax = float(0.0).toVar();
     Loop({ start: 0, end: 24, type: 'int', condition: '<' }, ({ i }) => {
       wMax.assign(max(wMax, pesos.element(i)));
     });
-    const wMin = max(W_MIN, wMax.sub(profundidad).sub(u.uPbrActivo.greaterThan(0.5).select(float(0.42), float(0.0))));
+    const wMin = max(W_MIN, wMax.sub(profundidad).sub(u.uPbrActivo.greaterThan(0.5).select(float(0.42), float(0.0)))).toConst();
 
     Loop({ start: 0, end: 24, type: 'int', condition: '<' }, ({ i }) => {
       const w = pesos.element(i);
@@ -904,29 +915,18 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
       const nPertL = vec3(0.0).toVar();
       const capaF = float(i);
 
-      If(tri.y.greaterThan(TRI_MIN), () => {
-        const res = hS.muestraCompleta(capaF, uvY, dxY, dyY, u.uRuptura, conRelieve);
+      Loop({ start: 0, end: 3, type: 'int', condition: '<', name: 'eje' }, ({ eje }) => {
+        const wE = eje.equal(0).select(tri.y, eje.equal(1).select(tri.x, tri.z));
+        If(wE.lessThanEqual(TRI_MIN), () => { Continue(); });
+        const uvE = eje.equal(0).select(uvY, eje.equal(1).select(uvX, uvZ));
+        const dxE = eje.equal(0).select(dxY, eje.equal(1).select(dxX, dxZ));
+        const dyE = eje.equal(0).select(dyY, eje.equal(1).select(dyX, dyZ));
+        const res = hS.muestraCompleta(capaF, uvE, dxE, dyE, u.uRuptura, conRelieve);
         const chE = res.get('ch'), npE = res.get('np');
-        ch.addAssign(chE.mul(tri.y));
-        np.addAssign(npE.mul(tri.y));
-        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.y), vec2(0.0));
-        nPertL.addAssign(vec3(g.x, 0.0, g.y));
-      });
-      If(tri.x.greaterThan(TRI_MIN), () => {
-        const res = hS.muestraCompleta(capaF, uvX, dxX, dyX, u.uRuptura, conRelieve);
-        const chE = res.get('ch'), npE = res.get('np');
-        ch.addAssign(chE.mul(tri.x));
-        np.addAssign(npE.mul(tri.x));
-        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.x), vec2(0.0));
-        nPertL.addAssign(vec3(0.0, g.y, g.x));
-      });
-      If(tri.z.greaterThan(TRI_MIN), () => {
-        const res = hS.muestraCompleta(capaF, uvZ, dxZ, dyZ, u.uRuptura, conRelieve);
-        const chE = res.get('ch'), npE = res.get('np');
-        ch.addAssign(chE.mul(tri.z));
-        np.addAssign(npE.mul(tri.z));
-        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.z), vec2(0.0));
-        nPertL.addAssign(vec3(g.x, g.y, 0.0));
+        ch.addAssign(chE.mul(wE));
+        np.addAssign(npE.mul(wE));
+        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(wE), vec2(0.0));
+        nPertL.addAssign(eje.equal(0).select(vec3(g.x, 0.0, g.y), eje.equal(1).select(vec3(0.0, g.y, g.x), vec3(g.x, g.y, 0.0))));
       });
       if (!baja) {
         If(conRelieve.lessThan(0.5), () => { np.assign(vec4(0.5, 0.5, 0.94, 1.0)); });
@@ -1301,15 +1301,18 @@ export function materialFormacionAcantilado(terrenoMat, estilo, capaDefecto) {
     const nGeo = nGeoLen.greaterThan(1e-6).select(nGeoRaw.div(max(nGeoLen, 1e-6)), nW).toVar();
     nGeo.mulAssign(sign(dot(nGeo, nW).add(1e-5)));
     const triRaw = pow(abs(normalize(mix(nW, nGeo, smoothstep(0.05, 0.25, float(1.0).sub(dot(nW, nGeo)))))), vec3(4.0));
-    const tri = triRaw.div(max(1e-4, triRaw.x.add(triRaw.y).add(triRaw.z)));
+    const tri = triRaw.div(max(1e-4, triRaw.x.add(triRaw.y).add(triRaw.z))).toVar();
+    If(tri.y.greaterThan(0.88), () => { tri.assign(vec3(0.0, 1.0, 0.0)); })
+      .ElseIf(tri.x.greaterThan(0.88), () => { tri.assign(vec3(1.0, 0.0, 0.0)); })
+      .ElseIf(tri.z.greaterThan(0.88), () => { tri.assign(vec3(0.0, 0.0, 1.0)); });
 
-    const escPared = srcU.uEscala.mul(1.38);
-    const uvY = q.div(escPared);
-    const uvX = vPosMundo.zy.div(escPared);
-    const uvZ = vPosMundo.xy.div(escPared);
-    const dxY = dFdx(uvY), dyY = dFdy(uvY);
-    const dxX = dFdx(uvX), dyX = dFdy(uvX);
-    const dxZ = dFdx(uvZ), dyZ = dFdy(uvZ);
+    const escPared = srcU.uEscala.mul(1.38).toConst();
+    const uvY = q.div(escPared).toConst();
+    const uvX = vPosMundo.zy.div(escPared).toConst();
+    const uvZ = vPosMundo.xy.div(escPared).toConst();
+    const dxY = dFdx(uvY).toConst(), dyY = dFdy(uvY).toConst();
+    const dxX = dFdx(uvX).toConst(), dyX = dFdy(uvX).toConst();
+    const dxZ = dFdx(uvZ).toConst(), dyZ = dFdy(uvZ).toConst();
 
     const accCol = vec3(0.0).toVar();
     const accNorm = vec3(0.0).toVar();
@@ -1321,39 +1324,28 @@ export function materialFormacionAcantilado(terrenoMat, estilo, capaDefecto) {
     const nMuestras = array([vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)]).toVar();
     const wMuestras = array([float(0.0), float(0.0), float(0.0), float(0.0)]).toVar();
     const nActivas = int(0).toVar();
-    const conRelieve = srcU.uPbrActivo.greaterThan(0.5).select(float(1.0), float(0.0));
+    const conRelieve = srcU.uPbrActivo.greaterThan(0.5).select(float(1.0), float(0.0)).toConst();
 
     Loop({ start: 0, end: 9, type: 'int', condition: '<' }, ({ i }) => {
       const esDef = i.greaterThanEqual(8);
       const capa = esDef.select(uForm.uCapaRocaDef, rCapas.element(i));
       const w = esDef.select(wDef, rPesos.element(i)).div(totR);
-      If(w.lessThanEqual(0.02), () => { Continue(); });
+      If(w.lessThanEqual(0.025), () => { Continue(); });
       const ch = vec4(0.0).toVar();
       const np = vec4(0.0).toVar();
       const nPertL = vec3(0.0).toVar();
-      If(tri.y.greaterThan(0.02), () => {
-        const res = hS.muestraCompleta(capa, uvY, dxY, dyY, srcU.uRuptura, conRelieve);
+      Loop({ start: 0, end: 3, type: 'int', condition: '<', name: 'eje' }, ({ eje }) => {
+        const wE = eje.equal(0).select(tri.y, eje.equal(1).select(tri.x, tri.z));
+        If(wE.lessThanEqual(0.06), () => { Continue(); });
+        const uvE = eje.equal(0).select(uvY, eje.equal(1).select(uvX, uvZ));
+        const dxE = eje.equal(0).select(dxY, eje.equal(1).select(dxX, dxZ));
+        const dyE = eje.equal(0).select(dyY, eje.equal(1).select(dyX, dyZ));
+        const res = hS.muestraCompleta(capa, uvE, dxE, dyE, srcU.uRuptura, conRelieve);
         const chE = res.get('ch'), npE = res.get('np');
-        ch.addAssign(chE.mul(tri.y));
-        np.addAssign(npE.mul(tri.y));
-        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.y), vec2(0.0));
-        nPertL.addAssign(vec3(g.x, 0.0, g.y));
-      });
-      If(tri.x.greaterThan(0.02), () => {
-        const res = hS.muestraCompleta(capa, uvX, dxX, dyX, srcU.uRuptura, conRelieve);
-        const chE = res.get('ch'), npE = res.get('np');
-        ch.addAssign(chE.mul(tri.x));
-        np.addAssign(npE.mul(tri.x));
-        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.x), vec2(0.0));
-        nPertL.addAssign(vec3(0.0, g.y, g.x));
-      });
-      If(tri.z.greaterThan(0.02), () => {
-        const res = hS.muestraCompleta(capa, uvZ, dxZ, dyZ, srcU.uRuptura, conRelieve);
-        const chE = res.get('ch'), npE = res.get('np');
-        ch.addAssign(chE.mul(tri.z));
-        np.addAssign(npE.mul(tri.z));
-        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(tri.z), vec2(0.0));
-        nPertL.addAssign(vec3(g.x, g.y, 0.0));
+        ch.addAssign(chE.mul(wE));
+        np.addAssign(npE.mul(wE));
+        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(wE), vec2(0.0));
+        nPertL.addAssign(eje.equal(0).select(vec3(g.x, 0.0, g.y), eje.equal(1).select(vec3(0.0, g.y, g.x), vec3(g.x, g.y, 0.0))));
       });
       If(conRelieve.lessThan(0.5), () => { np.assign(vec4(0.5, 0.5, 0.94, 1.0)); });
 
@@ -1566,7 +1558,7 @@ export function materialCamino(suelos) {
     const suelto = float(0.0).toVar();
     const pesoGrava = float(0.0).toVar();
     const pesoTierra = float(0.0).toVar();
-    const cdx = dFdx(vUvCam), cdy = dFdy(vUvCam);
+    const cdx = dFdx(vUvCam).toConst(), cdy = dFdy(vUvCam).toConst();
 
     Loop({ start: 0, end: 8, type: 'int', condition: '<' }, ({ i }) => {
       const pI = pw.element(i);

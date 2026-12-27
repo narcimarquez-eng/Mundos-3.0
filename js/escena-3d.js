@@ -3126,7 +3126,13 @@ export class Escena3D {
     const sm = this.renderer.shadowMap, dividido = this.comparador && this.comparador.activo;
     const sombrasAuto = sm.autoUpdate;
     if (!dividido && sombrasAuto) { sm.autoUpdate = false; sm.needsUpdate = true; }
-    if (this.csm) this.csm.turnoSombras(camara, this.o.editor || dividido || !sombrasAuto);
+    if (this.csm) {
+      if (sombrasAuto || sm.needsUpdate) {
+        this.csm.turnoSombras(camara, this.o.editor || dividido || !sombrasAuto);
+      } else {
+        for (const l of this.csm.luces) { l.shadow.autoUpdate = false; l.shadow.needsUpdate = false; }
+      }
+    }
     this.post.factorResolucion = this.resolucion ? this.resolucion.factor : 1;
     // lagos con agua realista: WateryJS dibuja la escena y compone el agua encima (si no toca, devuelve false)
     this.post.dibujarEscena = this.lagosWatery ? (cam, destino) => this.lagosWatery.dibujar(this.scene, cam, destino) : null;

@@ -127,3 +127,185 @@ test('guardia estática: cero APIs WebGL/GLSL heredadas activas en js/ y apps/',
   }
   assert.deepStrictEqual(hallazgos, [], 'Se encontraron APIs WebGL/GLSL heredadas:\n' + hallazgos.join('\n'));
 });
+
+function crearMockDomCanvas() {
+  const dummyCtx = {
+    fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    stroke() {}, fill() {}, arc() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+    save() {}, restore() {}, translate() {}, rotate() {}, scale() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+    createRadialGradient: () => ({ addColorStop() {} }),
+    getImageData: (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() {}, drawImage() {}, setTransform() {}, closePath() {}, ellipse() {}
+  };
+  return {
+    createElement: () => ({ width: 64, height: 64, getContext: () => dummyCtx, style: {} }),
+    createElementNS: () => ({ style: {}, getContext: () => null })
+  };
+}
+
+test('pradera esGeo3D mantiene ≤ 8 vertex buffers para compartir un único pipeline WebGPU', async () => {
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  try {
+    const THREE = await import('three/webgpu');
+    THREE.TSL = await import('three/tsl');
+    globalThis.window = { THREE };
+    globalThis.document = crearMockDomCanvas();
+    const { default: PraderaAtlasLib } = await cargar('js/pradera-atlas.js');
+    const rend = new THREE.WebGPURenderer();
+    rend.hasFeature = () => false;
+    rend.hasCompatibility = () => true;
+    rend._bindings = { getSharedBindGroup: g => g };
+
+    for (const [nombre, opts] of [['cerca', {}], ['lejos', { esLejana: true }]]) {
+      const malla = PraderaAtlasLib.crearCapaPradera(THREE, 'hierba', 10, {}, rend, opts);
+      assert.strictEqual(malla.userData.esGeo3D, true, `${nombre} debe ser esGeo3D`);
+      const attrs = malla.geometry.attributes;
+      const nAttrs = Object.keys(attrs).length;
+      assert.ok(nAttrs + 2 <= 8, `${nombre}: ${nAttrs} attrs + 2 instancia > 8`);
+      assert.ok(attrs.aLatRaiz && attrs.aLatRaiz.itemSize === 4, `${nombre}: falta aLatRaiz vec4`);
+      assert.strictEqual(attrs.uv, undefined, `${nombre}: uv no debe existir en esGeo3D`);
+      assert.strictEqual(attrs.aCell, undefined, `${nombre}: aCell no debe existir en esGeo3D`);
+    }
+  } finally {
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+  }
+});
+
+test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle) y en GLSL sin uniforms sin declarar', async () => {
+  const { execFileSync } = require('node:child_process');
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  try {
+    const THREE = await import('three/webgpu');
+    THREE.TSL = await import('three/tsl');
+    globalThis.window = {
+      THREE,
+      Escenario: { TIPOS_CAMINO: [['tierra'], ['grava'], ['adoquin'], ['asfalto'], ['arena'], ['losas'], ['empedrado'], ['barro']] }
+    };
+    globalThis.document = crearMockDomCanvas();
+    const S = await cargar('js/suelos.js');
+    const rend = new THREE.WebGPURenderer();
+    rend.hasFeature = () => false;
+    rend.hasCompatibility = () => true;
+    rend._bindings = { getSharedBindGroup: g => g };
+    const cam = new THREE.PerspectiveCamera();
+
+    const verificarUniforms = (nombre, code) => {
+      const refs = new Set(code.match(/\bnodeUniform\d+\b/g) || []);
+      const decls = new Set();
+      for (const m of code.matchAll(/\b(?:uniform\s+\S+\s+|var<[^>]+>\s+|mat\d+\s+|uint\s+|int\s+|vec\d+\s+|float\s+)(nodeUniform\d+)\b/g)) {
+        decls.add(m[1]);
+      }
+      for (const m of code.matchAll(/\b(nodeUniform\d+)\s*:/g)) {
+        decls.add(m[1]);
+      }
+      const faltan = [...refs].filter(r => !decls.has(r));
+      assert.deepStrictEqual(faltan, [], `${nombre}: uniforms sin declarar: ${faltan.join(', ')}`);
+    };
+
+    const crearCtx = () => {
+      const texArr = () => new THREE.DataArrayTexture(new Uint8Array(4 * 4 * 24 * 4), 4, 4, 24);
+      return {
+        suelos: { capas: texArr(), normales: texArr() },
+        mezcla: new THREE.DataArrayTexture(new Uint8Array(4 * 4 * 6 * 4), 4, 4, 6),
+        esc: { terreno: { tam: 100, res: 4, hierbaAuto: 0 } }
+      };
+    };
+    const crearGeoCam = () => {
+      const g = new THREE.PlaneGeometry(10, 10);
+      const nv = g.attributes.position.count;
+      g.setAttribute('aPesosA', new THREE.BufferAttribute(new Float32Array(nv * 4), 4));
+      g.setAttribute('aPesosB', new THREE.BufferAttribute(new Float32Array(nv * 4), 4));
+      g.setAttribute('aExtra', new THREE.BufferAttribute(new Float32Array(nv * 4), 4));
+      return g;
+    };
+
+    const c1 = crearCtx(), c2 = crearCtx();
+    const matT1 = S.materialTerreno(c1.suelos, c1.mezcla, c1.esc, { calidad: 'media' });
+    const matT2 = S.materialTerreno(c2.suelos, c2.mezcla, c2.esc, { calidad: 'media' });
+    const matF = S.materialFormacionAcantilado(matT1, 'granito_anguloso', 3);
+    const matC = S.materialCamino(c1.suelos);
+
+    const shadersW = {};
+    for (const [nombre, mesh] of [
+      ['terreno1', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), matT1)],
+      ['terreno2', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), matT2)],
+      ['acantilado', new THREE.Mesh(new THREE.BoxGeometry(), matF)],
+      ['camino', new THREE.Mesh(crearGeoCam(), matC)]
+    ]) {
+      const bW = new THREE.WGSLNodeBuilder(mesh, rend);
+      bW.camera = cam;
+      bW.build();
+      verificarUniforms(`WGSL ${nombre}`, bW.fragmentShader);
+      shadersW[nombre] = bW.fragmentShader;
+    }
+
+    const wgsl = shadersW.terreno1;
+    assert.ok(wgsl.length < 48000, `WGSL demasiado grande: ${wgsl.length} bytes`);
+    for (const fnName of ['hashSuelo', 'ruidoSuelo', 'fbmSuelo', 'escalaCapa', 'rupturaCapa']) {
+      assert.match(wgsl, new RegExp(`fn ${fnName}\\s*\\(`), `Falta función WGSL ${fnName}`);
+    }
+    const loopMatch = wgsl.match(/for\s*\(\s*var\s+i\s*:\s*i32\s*=\s*0\s*;\s*i\s*<\s*24[\s\S]*?\n\t\}/);
+    assert.ok(loopMatch, 'No se encontró el bucle de 24 capas en WGSL');
+    assert.strictEqual(/dpd[xy]\(/.test(loopMatch[0]), false, 'No debe haber dpdx/dpdy dentro del bucle de 24 capas');
+
+    // Verificar GLSL en un proceso Node aislado (evita colisión de caché de FunctionNode entre WGSL y GLSL)
+    // y compilar los 4 materiales seguidos sobre el mismo renderer para cazar regresiones de _functionNodeCache.
+    const scriptGLSL = `
+      import('three/webgpu').then(async THREE => {
+        THREE.TSL = await import('three/tsl');
+        const c = { fillRect(){}, clearRect(){}, beginPath(){}, moveTo(){}, lineTo(){}, stroke(){}, fill(){}, arc(){}, quadraticCurveTo(){}, bezierCurveTo(){}, save(){}, restore(){}, translate(){}, rotate(){}, scale(){}, createLinearGradient:()=>({addColorStop(){}}), createRadialGradient:()=>({addColorStop(){}}), getImageData:(x,y,w,h)=>({data:new Uint8ClampedArray(w*h*4)}), putImageData(){}, drawImage(){}, setTransform(){}, closePath(){}, ellipse(){} };
+        globalThis.window = { THREE, Escenario: { TIPOS_CAMINO: [['tierra'],['grava'],['adoquin'],['asfalto'],['arena'],['losas'],['empedrado'],['barro']] } };
+        globalThis.document = { createElement: () => ({ width: 64, height: 64, getContext: () => c, style: {} }), createElementNS: () => ({ style: {}, getContext: () => null }) };
+        const S = await import('./js/suelos.js');
+        const rend = new THREE.WebGPURenderer();
+        rend.hasFeature = () => false; rend.hasCompatibility = () => true; rend._bindings = { getSharedBindGroup: g => g };
+        const cam = new THREE.PerspectiveCamera();
+        const mk = () => {
+          const t = () => new THREE.DataArrayTexture(new Uint8Array(4*4*24*4), 4, 4, 24);
+          return { suelos: { capas: t(), normales: t() }, mezcla: new THREE.DataArrayTexture(new Uint8Array(4*4*6*4), 4, 4, 6), esc: { terreno: { tam: 100, res: 4, hierbaAuto: 0 } } };
+        };
+        const mkCamGeo = () => {
+          const g = new THREE.PlaneGeometry(10, 10); const nv = g.attributes.position.count;
+          g.setAttribute('aPesosA', new THREE.BufferAttribute(new Float32Array(nv * 4), 4));
+          g.setAttribute('aPesosB', new THREE.BufferAttribute(new Float32Array(nv * 4), 4));
+          g.setAttribute('aExtra', new THREE.BufferAttribute(new Float32Array(nv * 4), 4));
+          return g;
+        };
+        const checkU = (name, code) => {
+          const refs = new Set(code.match(/\\bnodeUniform\\d+\\b/g) || []);
+          const decls = new Set();
+          for (const m of code.matchAll(/\\b(?:uniform\\s+\\S+\\s+|mat\\d+\\s+|uint\\s+|int\\s+|vec\\d+\\s+|float\\s+)(nodeUniform\\d+)\\b/g)) decls.add(m[1]);
+          const missing = [...refs].filter(r => !decls.has(r));
+          if (missing.length) throw new Error(name + ' missing uniforms: ' + missing.join(', '));
+        };
+        const c1 = mk(), c2 = mk();
+        const mt1 = S.materialTerreno(c1.suelos, c1.mezcla, c1.esc, { calidad: 'media' });
+        const mt2 = S.materialTerreno(c2.suelos, c2.mezcla, c2.esc, { calidad: 'media' });
+        const mf = S.materialFormacionAcantilado(mt1, 'granito_anguloso', 3);
+        const mc = S.materialCamino(c1.suelos);
+        for (const [n, mesh] of [
+          ['terreno1', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), mt1)],
+          ['terreno2', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), mt2)],
+          ['acantilado', new THREE.Mesh(new THREE.BoxGeometry(), mf)],
+          ['camino', new THREE.Mesh(mkCamGeo(), mc)]
+        ]) {
+          const bG = new THREE.GLSLNodeBuilder(mesh, rend); bG.camera = cam; bG.build();
+          checkU('GLSL ' + n, bG.fragmentShader);
+          if (n === 'terreno1') {
+            if (!/float ruidoSuelo\\s*\\(/.test(bG.fragmentShader)) throw new Error('Falta ruidoSuelo en GLSL');
+            if (bG.fragmentShader.length >= 48000) throw new Error('GLSL demasiado grande: ' + bG.fragmentShader.length);
+          }
+        }
+      }).catch(e => { console.error(e); process.exit(1); });
+    `;
+    execFileSync(process.execPath, ['-e', scriptGLSL], { cwd: RAIZ, stdio: 'pipe' });
+  } finally {
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+  }
+});
+

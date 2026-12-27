@@ -137,7 +137,7 @@ export const ruido2TSL = Fn(([p]) => {
   const c = hash2TSL(i.add(vec2(0.0, 1.0)));
   const d = hash2TSL(i.add(vec2(1.0, 1.0)));
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-});
+}).setLayout({ name: 'ruido2TSL', type: 'float', inputs: [{ name: 'p', type: 'vec2' }] });
 
 export function fbm2TSL(p) {
   return ruido2TSL(p).mul(0.62).add(ruido2TSL(p.mul(2.13).add(vec2(7.3, 13.1))).mul(0.38));

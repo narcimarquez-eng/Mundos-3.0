@@ -10,6 +10,7 @@ import { obtenerInfoGPU } from './motor-webgpu.js';
 
 const $ = id => document.getElementById(id), E = window.Escenario, A = window.Almacen, CLAVE = 'mundos.prueba-rendimiento';
 const qs = new URLSearchParams(location.search);
+const ES_MARCO = qs.get('marco') === '1';
 const SEG = Math.max(0.5, Number(qs.get('segundos')) || 4), DESCARTE = Math.min(600, SEG * 250); // por parada; al saltar de sitio hay un tirón que no cuenta
 const leer = () => { try { return JSON.parse(sessionStorage.getItem(CLAVE)); } catch (e) { return null; } };
 const guardar = s => { try { if (s) sessionStorage.setItem(CLAVE, JSON.stringify(s)); else sessionStorage.removeItem(CLAVE); } catch (e) { /* sin almacenamiento */ } };
@@ -47,13 +48,21 @@ async function salirPantallaCompleta() {
   } catch (e) { /* nada */ }
 }
 
-async function probar(estado, clave, esCancelada = () => false) {
-  const n = NIVELES_PRUEBA[clave], paso = estado.niveles.indexOf(clave), t0 = performance.now();
-  const decir = (t, f) => { $('aviso').textContent = t; $('barra').style.width = Math.round((paso + f) / estado.niveles.length * 100) + '%'; };
+function actualizarEstadoUI(estado, clave, texto, f) {
+  const paso = Math.max(0, estado.niveles.indexOf(clave));
+  $('aviso').textContent = texto;
+  $('barra').style.width = Math.round((paso + (f || 0)) / Math.max(1, estado.niveles.length) * 100) + '%';
+}
+
+async function probar(estado, clave, alProgreso, esCancelada = () => false) {
+  const n = NIVELES_PRUEBA[clave], t0 = performance.now();
+  const decir = (t, f) => {
+    if (typeof alProgreso === 'function') alProgreso(t, f);
+    else actualizarEstadoUI(estado, clave, t, f);
+  };
   ver('prueba'); decir(`${n.nombre}: cargando el mapa…`, 0.02);
-  let bloqueo = null, mundo = null, alVisibilidad = null;
+  let mundo = null, alVisibilidad = null;
   try {
-    try { bloqueo = await navigator.wakeLock.request('screen'); } catch (e) { /* que no se apague la pantalla, si se puede */ }
     mundo = await crearMundo({ contenedor: $('vista'), calidad: n.base, pradera: n.hierba });
     if (esCancelada()) return null;
     mundo.dibujar = false;
@@ -130,7 +139,6 @@ async function probar(estado, clave, esCancelada = () => false) {
     return Object.assign(r, { carga, carga3d: mundo.escena.tiemposPreparar, desglose, ancho: c.width, alto: c.height });
   } finally {
     if (alVisibilidad) document.removeEventListener('visibilitychange', alVisibilidad);
-    if (bloqueo) bloqueo.release().catch(() => {});
     if (mundo) try { mundo.destruir(); } catch (e) { /* nada */ }
     $('vista').textContent = '';
   }
@@ -176,6 +184,92 @@ async function desglosar(mundo, colocar, lugar, decir, esCancelada = () => false
   return sal;
 }
 
+// Ejecución aislada dentro de <iframe id="marco">: cada calidad arranca con su propio contexto JS y WebGPU
+// para no heredar texturas ni cachés de módulos del dispositivo anterior sin salir de pantalla completa.
+async function ejecutarMarco() {
+  document.body.classList.add('en-marco');
+  $('estado').hidden = true;
+  const clave = qs.get('nivel');
+  const estado = leer();
+  let enviado = false;
+  const enviarResultado = (resultado, infoEquipo) => {
+    if (enviado) return;
+    enviado = true;
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ tipo: 'rendimiento:resultado', clave, resultado, equipo: infoEquipo || null }, location.origin);
+    }
+  };
+  const alErrorGlobal = ev => {
+    const msg = (ev && (ev.message || (ev.reason && ev.reason.message))) || 'Error inesperado en la prueba';
+    enviarResultado({ fallo: msg }, estado && estado.equipo);
+  };
+  window.addEventListener('error', alErrorGlobal);
+  window.addEventListener('unhandledrejection', alErrorGlobal);
+  if (!estado || !clave || !NIVELES_PRUEBA[clave]) {
+    enviarResultado({ fallo: 'Faltan datos para iniciar la calidad solicitada' });
+    return;
+  }
+  let r;
+  try {
+    r = await probar(estado, clave, (texto, fraccion) => {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ tipo: 'rendimiento:progreso', clave, texto, fraccion }, location.origin);
+      }
+    });
+  } catch (e) {
+    console.error(e);
+    r = { fallo: e.message === 'perdido' ? 'La gráfica se quedó sin memoria' : e.message || 'Ha fallado' };
+  } finally {
+    window.removeEventListener('error', alErrorGlobal);
+    window.removeEventListener('unhandledrejection', alErrorGlobal);
+  }
+  enviarResultado(r, estado.equipo);
+}
+
+function probarEnMarco(estado, clave, registrarCancel) {
+  const n = NIVELES_PRUEBA[clave];
+  actualizarEstadoUI(estado, clave, `${n.nombre}: cargando el mapa…`, 0.02);
+  const params = new URLSearchParams();
+  params.set('marco', '1');
+  params.set('nivel', clave);
+  for (const k of ['segundos', 'blueprint', 'id']) if (qs.get(k)) params.set(k, qs.get(k));
+  const iframe = document.createElement('iframe');
+  iframe.id = 'marco';
+  iframe.allow = 'fullscreen';
+  iframe.src = `${location.pathname}?${params.toString()}`;
+  const pruebaEl = $('prueba');
+  pruebaEl.insertBefore(iframe, $('estado'));
+
+  return new Promise(resolve => {
+    let terminado = false;
+    const limpiar = () => {
+      window.removeEventListener('message', alMensaje);
+      iframe.onerror = null;
+      try { iframe.src = 'about:blank'; } catch (e) { /* nada */ }
+      iframe.remove();
+    };
+    const concluir = payload => {
+      if (terminado) return;
+      terminado = true;
+      limpiar();
+      resolve(payload);
+    };
+    const alMensaje = ev => {
+      if (ev.origin !== location.origin || ev.source !== iframe.contentWindow) return;
+      const d = ev.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.tipo === 'rendimiento:progreso' && d.clave === clave) {
+        actualizarEstadoUI(estado, clave, d.texto, d.fraccion);
+      } else if (d.tipo === 'rendimiento:resultado' && d.clave === clave) {
+        concluir({ resultado: d.resultado, equipo: d.equipo || null });
+      }
+    };
+    window.addEventListener('message', alMensaje);
+    iframe.onerror = () => concluir({ resultado: { fallo: 'No se pudo cargar el marco aislado' }, equipo: null });
+    registrarCancel(() => concluir({ cancelado: true }));
+  });
+}
+
 // Prueba terminada: los juegos del motor empezarán con esta calidad (si el jugador no ha elegido otra)
 function terminar(estado) {
   const nivel = calidadJuegos(estado.resultados);
@@ -215,25 +309,36 @@ async function rellenarMapas() {
 }
 
 async function ejecutarPruebas(estado) {
-  let cancelada = false;
+  let cancelada = false, cancelarMarco = null, bloqueo = null;
+  ver('prueba');
+  try { bloqueo = await navigator.wakeLock.request('screen'); } catch (e) { /* que no se apague la pantalla, si se puede */ }
   $('parar').onclick = async () => {
     cancelada = true;
     guardar(null);
+    if (cancelarMarco) cancelarMarco();
+    const marco = $('marco');
+    if (marco) { try { marco.src = 'about:blank'; } catch (e) { /* nada */ } marco.remove(); }
+    if (bloqueo) { bloqueo.release().catch(() => {}); bloqueo = null; }
     await salirPantallaCompleta();
     location.reload();
   };
-  while (estado.siguiente && !cancelada) {
-    const clave = estado.enCurso = estado.siguiente;
-    guardar(estado);
-    let r;
-    try { r = await probar(estado, clave, () => cancelada); }
-    catch (e) { console.error(e); r = { fallo: e.message === 'perdido' ? 'La gráfica se quedó sin memoria' : e.message || 'Ha fallado' }; }
-    if (cancelada || !leer()) return;
-    estado.resultados[clave] = r;
-    estado.enCurso = null;
-    estado.siguiente = (seguir(r) && estado.niveles[estado.niveles.indexOf(clave) + 1]) || null;
-    guardar(estado);
-    if (estado.siguiente) await espera(150);
+  try {
+    while (estado.siguiente && !cancelada) {
+      const clave = estado.enCurso = estado.siguiente;
+      guardar(estado);
+      const res = await probarEnMarco(estado, clave, fn => { cancelarMarco = fn; });
+      cancelarMarco = null;
+      if (cancelada || (res && res.cancelado) || !leer()) return;
+      const r = res && res.resultado ? res.resultado : { fallo: 'Ha fallado' };
+      estado.resultados[clave] = r;
+      if (res && res.equipo) estado.equipo = res.equipo;
+      estado.enCurso = null;
+      estado.siguiente = (seguir(r) && estado.niveles[estado.niveles.indexOf(clave) + 1]) || null;
+      guardar(estado);
+      if (estado.siguiente) await espera(300);
+    }
+  } finally {
+    if (bloqueo) { bloqueo.release().catch(() => {}); bloqueo = null; }
   }
   if (cancelada || !leer()) return;
   terminar(estado);
@@ -243,6 +348,7 @@ async function ejecutarPruebas(estado) {
 }
 
 async function arrancar() {
+  if (ES_MARCO) { await ejecutarMarco(); return; }
   const estado = leer();
   if (!estado) {
     $('empezar').onclick = async () => {
@@ -250,7 +356,7 @@ async function arrancar() {
       const nuevo = { mapa: { nombre: o.textContent, [tipo === 'id' ? 'id' : 'ruta']: valor }, niveles: ORDEN, siguiente: ORDEN[0], resultados: {} };
       guardar(nuevo);
       await entrarPantallaCompleta();
-      await espera(180);
+      await espera(400);
       await ejecutarPruebas(nuevo);
     };
     ver('inicio');

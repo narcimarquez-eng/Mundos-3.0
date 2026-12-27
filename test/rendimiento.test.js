@@ -83,22 +83,12 @@ test('el informe cuenta en qué se va la carga y cuánto cuesta cada cosa', asyn
   assert.match(t, /Milisegundos por fotograma en inicio: todo 31,4 · sin sombras 25/);
 });
 
-test('la prueba de rendimiento se ejecuta en pantalla completa con un iframe aislado por nivel y limpia GPU', () => {
+test('la prueba de rendimiento recarga la página entre niveles sin iframe ni pantalla completa forzada y runtime limpia GPU', () => {
   const fs = require('node:fs');
-  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'rendimiento.html'), 'utf8');
-  assert.match(htmlSrc, /#marco\s*\{/, 'rendimiento.html debe definir estilo para #marco');
-  assert.match(htmlSrc, /#estado\s*\{[^}]*z-index:\s*2/, '#estado debe quedar por encima de #marco');
-
   const rendSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'rendimiento.js'), 'utf8');
-  assert.match(rendSrc, /requestFullscreen\(\{ navigationUI: 'hide' \}\)/, 'debe pedir pantalla completa con navigationUI hide');
-  assert.match(rendSrc, /document\.exitFullscreen/, 'debe salir de pantalla completa al terminar o cancelar');
-  assert.match(rendSrc, /params\.set\('marco', '1'\)/, 'debe abrir cada nivel en un iframe aislado');
-  assert.match(rendSrc, /about:blank/, 'debe desmontar el iframe anterior con about:blank');
-  assert.match(rendSrc, /postMessage/, 'el iframe debe comunicar progreso y resultado con postMessage');
-  assert.match(rendSrc, /while \(estado\.siguiente && !cancelada\)/, 'debe encadenar niveles en la misma página');
-  assert.match(rendSrc, /mundo\.destruir\(\)/, 'debe destruir el mundo anterior al terminar cada nivel');
-  const empez = rendSrc.slice(rendSrc.indexOf("$('empezar').onclick"), rendSrc.indexOf("ver('inicio')"));
-  assert.strictEqual(/location\.reload/.test(empez), false, 'empezar no debe recargar la página antes de medir');
+  assert.match(rendSrc, /location\.reload\(\)/, 'debe recargar la página entre niveles para liberar WebGPU');
+  assert.strictEqual(/requestFullscreen/.test(rendSrc), false, 'no debe forzar pantalla completa sin recarga');
+  assert.strictEqual(/createElement\('iframe'\)/.test(rendSrc), false, 'no debe usar iframe para aislar niveles');
 
   const rtSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'runtime.js'), 'utf8');
   for (const parte of ['escena.post.dispose()', 'escena.marOceanico.dispose()', 'escena.climaAW.desactivarCielo()', 'renderer.dispose()']) {

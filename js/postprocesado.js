@@ -74,6 +74,7 @@ export class PipelinePostprocesado {
     this._ancho = 0;
     this._alto = 0;
     this._pr = 0;
+    this._tmpSize = new THREE.Vector2();
     this._falloComposer = false;
     this._enPipeline = false;
     this._framesPipeline = 0;
@@ -191,8 +192,10 @@ export class PipelinePostprocesado {
     } else {
       this.scenePass = pass(this.scene, this.camara);
       if (this.o.ssao) {
+        const escalaSsao = Math.max(0.35, Math.min(1.0, (this.factorResolucion || 1) * 0.5));
         this.prePass = pass(this.scene, this.camara);
         this.prePass.transparent = false;
+        if (typeof this.prePass.setResolutionScale === 'function') this.prePass.setResolutionScale(escalaSsao);
         this.prePass.setMRT(mrt({ output: packNormalToRGB(normalView) }));
         const normTex = this.prePass.getTexture('output');
         if (normTex) normTex.type = THREE.UnsignedByteType;
@@ -203,7 +206,7 @@ export class PipelinePostprocesado {
         this.ssaoPass.intensity.value = 1.25;
         this.ssaoPass.bias.value = 0.025;
         this.ssaoPass.samples.value = 12;
-        this.ssaoPass.resolutionScale = Math.max(0.35, Math.min(1.0, (this.factorResolucion || 1) * 0.5));
+        this.ssaoPass.resolutionScale = escalaSsao;
         this.scenePass.contextNode = builtinAOContext(this.ssaoPass.getTextureNode().sample(screenUV).r);
       }
       hdrNode = this.scenePass.getTextureNode('output');
@@ -267,7 +270,7 @@ export class PipelinePostprocesado {
       if (this.ssaoPass) this.ssaoPass.camera = camara;
     }
     if (!this.pipeline) return;
-    const size = new THREE.Vector2();
+    const size = this._tmpSize;
     this.renderer.getSize(size);
     const w = Math.max(2, Math.floor(size.x));
     const h = Math.max(2, Math.floor(size.y));
@@ -279,7 +282,11 @@ export class PipelinePostprocesado {
       if (this._modoAgua) this._asegurarWaterRT();
     }
     if (this.ssaoPass) {
-      this.ssaoPass.resolutionScale = Math.max(0.35, Math.min(1.0, (this.factorResolucion || 1) * 0.5));
+      const escala = Math.max(0.35, Math.min(1.0, (this.factorResolucion || 1) * 0.5));
+      this.ssaoPass.resolutionScale = escala;
+      if (this.prePass && typeof this.prePass.setResolutionScale === 'function' && (!this.prePass.getResolutionScale || Math.abs(this.prePass.getResolutionScale() - escala) > 0.01)) {
+        this.prePass.setResolutionScale(escala);
+      }
     }
   }
 

@@ -32,7 +32,7 @@ export const RADIOS_PRADERA = {
 };
 const DETALLE = { baja: 16, media: 24, alta: 36 };
 const RELLENO = { baja: 0, media: 30, alta: 42 }; // hasta dónde se rellenan los claros con hierba corta
-const SOMBRA = { baja: 0, media: 21, alta: 32 };
+const SOMBRA = { baja: 0, media: 0, alta: 32 };
 // En la cascada de sombra lejana un píxel mide casi 1 m: ahí una brizna no se ve y no se dibuja
 const SEMIANCHO_SOMBRA_MAX = 220;
 function antesSombra(_r, o, _c, camSombra) {
@@ -42,7 +42,7 @@ function antesSombra(_r, o, _c, camSombra) {
 }
 function trasSombra(_r, o) { o.count = o.userData.nReal; usarTramo(o.geometry, false); }
 function antesDibujo(_r, _s, _c, geo) { usarTramo(geo, !!this.userData.sencilla); }
-const LOTE_CERCA = 1, LOTE_LEJOS = 4; // teselas por lado de cada lote; los de cerca, pequeños: el detalle se decide por lote
+const LOTE_CERCA = 2, LOTE_LEJOS = 4; // teselas por lado de cada lote (32 m cerca, 64 m lejos)
 // Color según el suelo donde crece (hierba ligeramente desaturada hacia oliva natural, hierba seca más dorada…)
 const TINTE_SUELO = { 1: [0.88, 0.84, 0.72], 2: [2.15, 1.30, 0.95], 10: [0.85, 0.90, 0.72], 3: [1.06, 0.94, 0.76], 5: [1.12, 1.00, 0.70], 8: [0.88, 0.85, 0.68], 6: [1.05, 1.08, 1.1] };
 
@@ -125,7 +125,9 @@ export class Pradera {
     this.lotes = new Map();     // 'nivel,lx,lz' → { firma, mallas: { tipo: malla }, x, z, lado, nivel }
     this.libres = {};           // mallas sin usar, por molde
     this.capas = {};
-    const sombra = { castShadow: true, sombraFadeStart: this.dSombra - 7, sombraFadeEnd: this.dSombra };
+    const sombra = this.dSombra > 0
+      ? { castShadow: true, sombraFadeStart: this.dSombra - 7, sombraFadeEnd: this.dSombra }
+      : { castShadow: false };
     for (const tipo of TIPOS) {
       const cerca = L.crearCapaPradera(THREE, tipo, 1, this.u, rend, tipo === 'camino' ? { fadeStart: this.dRelleno * 0.6, fadeEnd: this.dRelleno, castShadow: false } : Object.assign({ fadeStart: r.cerca - 9, fadeEnd: r.cerca }, sombra));
       const lejos = L.crearCapaPradera(THREE, tipo, 1, this.u, rend, { esLejana: true, castShadow: false, texCompartida: cerca.userData.atlasTex, fadeInStart: r.cerca - 9, fadeInEnd: r.cerca - 1, fadeStart: r.lejos - 30, fadeEnd: r.lejos });
@@ -193,7 +195,7 @@ export class Pradera {
       if (!hay && !veg.size) continue;
       for (const k of ['cerca', 'lejos']) {
         const p = this._tomarMalla(tipo, k, 1);
-        for (const m of [p.malla, p.detalle]) if (m) { m.count = 0; m.visible = true; m.castShadow = k === 'cerca' && tipo !== 'camino' && m === p.malla; this.grupo.add(m); }
+        for (const m of [p.malla, p.detalle]) if (m) { m.count = 0; m.visible = true; m.castShadow = this.dSombra > 0 && k === 'cerca' && tipo !== 'camino' && m === p.malla; this.grupo.add(m); }
         puestas.push(p);
       }
     }
@@ -721,9 +723,14 @@ export class Pradera {
     const m = this.esc.terreno.tam / 2;
     this._limite = performance.now() + 4;
     this._pendiente = false;
-    const orden = [];
-    for (let a = -tMax; a <= tMax; a++) for (let b = -tMax; b <= tMax; b++) orden.push([a, b, a * a + b * b]);
-    orden.sort((p, q) => p[2] - q[2]);
+    if (!this._ordenPorTMax) this._ordenPorTMax = new Map();
+    let orden = this._ordenPorTMax.get(tMax);
+    if (!orden) {
+      orden = [];
+      for (let a = -tMax; a <= tMax; a++) for (let b = -tMax; b <= tMax; b++) orden.push([a, b, a * a + b * b]);
+      orden.sort((p, q) => p[2] - q[2]);
+      this._ordenPorTMax.set(tMax, orden);
+    }
     for (const [a, b] of orden) {
       const tx = tcx + a, tz = tcz + b;
       const x0 = tx * TESELA, z0 = tz * TESELA;

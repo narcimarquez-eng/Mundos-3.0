@@ -3125,13 +3125,17 @@ export class Escena3D {
     // el primer dibujo gasta needsUpdate y los demás reutilizan los mapas.
     const sm = this.renderer.shadowMap, dividido = this.comparador && this.comparador.activo;
     const sombrasAuto = sm.autoUpdate;
+    const sombrasPedidas = sm.needsUpdate;
     if (!dividido && sombrasAuto) { sm.autoUpdate = false; sm.needsUpdate = true; }
     if (this.csm) {
-      if (sombrasAuto || sm.needsUpdate) {
-        this.csm.turnoSombras(camara, this.o.editor || dividido || !sombrasAuto);
+      if (sombrasAuto || sombrasPedidas) {
+        this.csm.turnoSombras(camara, this.o.editor || dividido || (!sombrasAuto && sombrasPedidas));
       } else {
         for (const l of this.csm.luces) { l.shadow.autoUpdate = false; l.shadow.needsUpdate = false; }
       }
+    } else if (this.sol && this.sol.shadow) {
+      this.sol.shadow.autoUpdate = false;
+      this.sol.shadow.needsUpdate = sombrasAuto || sombrasPedidas;
     }
     this.post.factorResolucion = this.resolucion ? this.resolucion.factor : 1;
     // lagos con agua realista: WateryJS dibuja la escena y compone el agua encima (si no toca, devuelve false)
@@ -3147,10 +3151,12 @@ export class Escena3D {
       this.post.render(camara);
     }
     sm.autoUpdate = sombrasAuto;
+    sm.needsUpdate = false;
   }
 
   // --- Construcción completa ---
   construir(esc) {
+    this._animablesSucios = true;
     this.interiores.vaciar();
     this.esc = esc;
     if (!this.o.fotorrealismo && esc.ambiente && esc.ambiente.fotorrealismo) {
@@ -4081,7 +4087,7 @@ export class Escena3D {
   _crearMarOceanico() {
     if (this.marOceanico) return this.marOceanico;
     try {
-      const mar = new MarOceanico(this.renderer, { tiempo: this.tiempoAgua });
+      const mar = new MarOceanico(this.renderer, { tiempo: this.tiempoAgua, calidad: this.o.calidad });
       const m = mar.material;
       if (this.dirSol) { mar.u.uDirSol.value.copy(this.dirSol); mar.u.uColorSol.value.copy(this.sol.color).multiplyScalar((this._intensidadSol || this.sol.intensity) / 2.75); }
       if (this.entornoAgua && this.entornoAgua.textura) m.envMap = this.entornoAgua.textura;
@@ -5567,7 +5573,7 @@ export class Escena3D {
     if (this.cieloIslas && this.cieloIslas.malla.visible) this.cieloIslas.actualizar(this.reloj);
     if (this.clima) this.clima.actualizar(dt, camara, this._zonasViento());
     if (this.climaAW && camara) this._actualizarClimaAW(dt, camara);
-    if (this.marOceanico && this.agua === this.marOceanico.mesh && this.agua.visible) {
+    if (this.marOceanico && this.agua === this.marOceanico.mesh && this.agua.visible && this.gTerreno.visible) {
       if (this._fondoMarSucio || this.marOceanico._nivelFondo !== this.esc.terreno.agua.nivel) {
         this._tFondoMar = (this._tFondoMar || 0) + dt;
         if (this._tFondoMar > 0.4) { this._tFondoMar = 0; this._fondoMarSucio = false; this.marOceanico.actualizarFondo(this.esc); }
@@ -5623,8 +5629,9 @@ export class Escena3D {
     if (this.cielo.material.uniforms.time) this.cielo.material.uniforms.time.value = this.reloj;
     for (const m of this.mezcladores) m.update(dt);
     const tj = this.tiempoJuego();
-    this.gElementos.traverse(o => { if (o.userData.girar) o.rotation.y += dt * 2; if (o.userData.animar) o.userData.animar(tj, dt, camara); });
-    this.gCaminos.traverse(o => { if (o.userData.animar) o.userData.animar(tj, dt, camara); });
+    const anim = this._obtenerAnimables();
+    for (let i = 0; i < anim.girar.length; i++) anim.girar[i].rotation.y += dt * 2;
+    for (let i = 0; i < anim.animar.length; i++) anim.animar[i].userData.animar(tj, dt, camara);
     if (camara && this._repartosAssets) for (const r of this._repartosAssets) r.actualizar(camara.position);
     if (this.pueblosVivos && this.pueblosVivos.size) {
       for (const vivo of this.pueblosVivos.values()) {
@@ -5635,6 +5642,23 @@ export class Escena3D {
         }
       }
     }
+  }
+  _obtenerAnimables() {
+    const ahora = this.reloj || 0;
+    const nEl = this.gElementos ? this.gElementos.children.length : 0;
+    const nCam = this.gCaminos ? this.gCaminos.children.length : 0;
+    if (!this._animables || this._animablesSucios || this._animNEl !== nEl || this._animNCam !== nCam || (ahora - (this._tScanAnim || -9) > 1.0)) {
+      const girar = [];
+      const animar = [];
+      if (this.gElementos) this.gElementos.traverse(o => { if (o.userData.girar) girar.push(o); if (o.userData.animar) animar.push(o); });
+      if (this.gCaminos) this.gCaminos.traverse(o => { if (o.userData.animar) animar.push(o); });
+      this._animables = { girar, animar };
+      this._animablesSucios = false;
+      this._animNEl = nEl;
+      this._animNCam = nCam;
+      this._tScanAnim = ahora;
+    }
+    return this._animables;
   }
   _actualizarClimaAW(dt, camara) {
     const aw = this.climaAW;

@@ -108,7 +108,7 @@ async function desglosar(mundo, colocar, lugar, decir) {
   const pueblos = e.esc.elementos.filter(q => q.tipo === 'pueblo').map(q => e.objetos.get(q.id)).filter(Boolean);
   const bloomActivo = !!(e.post && e.post.o && e.post.o.bloom);
   const poner = {
-    sombras: v => { r.shadowMap.autoUpdate = v; },
+    sombras: v => { r.shadowMap.autoUpdate = v; r.shadowMap.needsUpdate = v; },
     suelo: v => { e.gTerreno.visible = v; },
     hierba: v => { if (e.pradera && e.pradera.setVisible) e.pradera.setVisible(v); },
     pueblo: v => { for (const g of pueblos) g.visible = v; },

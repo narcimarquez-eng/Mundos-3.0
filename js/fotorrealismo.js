@@ -236,6 +236,9 @@ const _csmUp = new THREE.Vector3();
 const _csmWorldUp = new THREE.Vector3(0, 1, 0);
 const _csmPos = new THREE.Vector3();
 const _csmDir = new THREE.Vector3();
+const _csmC0 = new THREE.Vector3();
+const _csmC1 = new THREE.Vector3();
+const _csmC2 = new THREE.Vector3();
 
 export class SistemaSombrasCascada {
   constructor(scene, solPrincipal, opts) {
@@ -264,18 +267,20 @@ export class SistemaSombrasCascada {
     this._color = solPrincipal.color.clone();
     this._activo = !!this.o.activo;
     this._sombrasPermitidas = true;
+    this._perfil = 'equilibrado';
   }
 
   configurar({ activo, sombras, perfil, calidad }) {
     if (activo !== undefined) this._activo = !!activo;
     if (sombras !== undefined) this._sombrasPermitidas = !!sombras;
     if (calidad !== undefined) this.o.calidad = calidad;
-    const p = PERFILES_RENDIMIENTO[perfil] || PERFILES_RENDIMIENTO.equilibrado;
+    this._perfil = perfil || this._perfil || 'equilibrado';
+    const p = PERFILES_RENDIMIENTO[this._perfil] || PERFILES_RENDIMIENTO.equilibrado;
     const usarCsm = this._activo && this._sombrasPermitidas && p.csm && this.o.calidad !== 'baja';
 
     const res0 = !this._sombrasPermitidas ? 512 : (this.o.calidad === 'alta' ? 4096 : p.mapaSombra);
-    const res1 = perfil === 'cinematografico' ? 2048 : 1024;
-    const res2 = 1024;
+    const res1 = this._perfil === 'cinematografico' ? 2048 : 1024;
+    const res2 = this._perfil === 'equilibrado' ? 512 : 1024;
     const resList = [res0, res1, res2];
 
     for (let i = 0; i < 3; i++) {
@@ -293,11 +298,11 @@ export class SistemaSombrasCascada {
     this.aplicarLuz(this._color, this._intensidadTotal);
   }
 
-  // Reparte el trabajo de las cascadas entre fotogramas: la cercana se dibuja siempre; la media, 1 de cada 3, y la
-  // lejana, 1 de cada 9 (nunca coinciden). Se fuerzan todas si la cámara da un salto o cambia el sol. Cada mapa
-  // conserva la matriz con la que se dibujó, así que las sombras no se desplazan mientras esperan turno.
+  // Reparte el trabajo de las cascadas entre fotogramas: en cinematográfico la cercana se dibuja siempre, la media
+  // 1 de cada 3 y la lejana 1 de cada 9 (nunca coinciden). En equilibrado se reparten en 18 turnos sin solaparse
+  // (cercana pares 9/18, media 1/7/13, lejana 3): como máximo una cascada por fotograma normal. Se fuerzan todas si
+  // la cámara da un salto o cambia el sol. Cada mapa conserva la matriz con la que se dibujó.
   turnoSombras(camara, todas) {
-    const n = this._nTurno = ((this._nTurno || 0) + 1) % 9;
     const p = _csmPos.setFromMatrixPosition(camara.matrixWorld);
     const dir = _csmDir.copy(this.sol0.position).sub(this.sol0.target.position).normalize();
     if (!this._camTurno) { this._camTurno = p.clone(); this._dirTurno = dir.clone(); this._turnoForzado = true; }
@@ -306,7 +311,14 @@ export class SistemaSombrasCascada {
     this._camTurno.copy(p);
     if (todo) this._dirTurno.copy(dir);
     this._turnoForzado = false;
-    const toca = [true, todo || n % 3 === 1, todo || n === 0];
+    let toca;
+    if (this._perfil === 'equilibrado') {
+      const n = this._nTurno = ((this._nTurno == null ? -1 : this._nTurno) + 1) % 18;
+      toca = [todo || (n % 2 === 0), todo || (n === 1 || n === 7 || n === 13), todo || (n === 3)];
+    } else {
+      const n = this._nTurno = ((this._nTurno || 0) + 1) % 9;
+      toca = [true, todo || n % 3 === 1, todo || n === 0];
+    }
     for (let i = 0; i < 3; i++) {
       const s = this.luces[i].shadow;
       s.autoUpdate = false;
@@ -383,11 +395,11 @@ export class SistemaSombrasCascada {
     const r1 = Math.min(320, this.radiosBase[1] * Math.sqrt(escalaMundo) * Math.min(1.6, factorAltura));
     const r2 = Math.min(900, this.radiosBase[2] * escalaMundo);
 
-    const c0 = new THREE.Vector3().copy(base).addScaledVector(_csmFwd, r0 * 0.58);
+    const c0 = _csmC0.copy(base).addScaledVector(_csmFwd, r0 * 0.58);
     if (foco) c0.y = foco.y;
-    const c1 = new THREE.Vector3().copy(base).addScaledVector(_csmFwd, r1 * 0.55);
+    const c1 = _csmC1.copy(base).addScaledVector(_csmFwd, r1 * 0.55);
     if (foco) c1.y = foco.y;
-    const c2 = new THREE.Vector3().copy(foco || base).lerp(base, 0.35).addScaledVector(_csmFwd, r2 * 0.35);
+    const c2 = _csmC2.copy(foco || base).lerp(base, 0.35).addScaledVector(_csmFwd, r2 * 0.35);
 
     this._ajustarFrustum(this.sol0, dirSol, c0, r0, 0.06);
     this._ajustarFrustum(this.sol1, dirSol, c1, r1, 0.44);

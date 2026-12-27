@@ -320,3 +320,98 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
   }
 });
 
+test('CSM equilibrado reparte 18 turnos sin solaparse ([9, 3, 1], máx 1/fotograma) y res2=512', async () => {
+  const THREE = await import('three/webgpu');
+  const { SistemaSombrasCascada } = await cargar('js/fotorrealismo.js');
+  const scene = new THREE.Scene(), sol = new THREE.DirectionalLight('#fff', 2); scene.add(sol, sol.target);
+  const csm = new SistemaSombrasCascada(scene, sol, {});
+  csm.configurar({ activo: true, sombras: true, perfil: 'equilibrado', calidad: 'media' });
+  assert.strictEqual(csm.sol2.shadow.mapSize.width, 512, 'cascada lejana en equilibrado debe ser 512');
+  const cam = new THREE.PerspectiveCamera(); cam.updateMatrixWorld();
+  for (const l of csm.luces) l.shadow.map = { dispose() {} };
+  const turno = todas => {
+    csm.luces.forEach(l => { l.shadow.needsUpdate = false; });
+    csm.turnoSombras(cam, todas);
+    return csm.luces.map(l => +l.shadow.needsUpdate);
+  };
+  assert.deepStrictEqual(turno(), [1, 1, 1], 'el primer fotograma dibuja las tres cascadas');
+  const suma = [0, 0, 0];
+  let maxSimultaneas = 0;
+  for (let i = 0; i < 18; i++) {
+    const r = turno();
+    r.forEach((v, k) => { suma[k] += v; });
+    maxSimultaneas = Math.max(maxSimultaneas, r[0] + r[1] + r[2]);
+  }
+  assert.deepStrictEqual(suma, [9, 3, 1]);
+  assert.strictEqual(maxSimultaneas, 1, 'en equilibrado nunca coinciden dos cascadas en un fotograma normal');
+  cam.position.x = 50; cam.updateMatrixWorld();
+  assert.deepStrictEqual(turno(), [1, 1, 1], 'un salto de cámara fuerza todas las cascadas');
+  assert.deepStrictEqual(turno(true), [1, 1, 1], 'todas=true fuerza todas las cascadas');
+});
+
+test('MarOceanico usa mallaPolar(128) y regula sim.update a 20 Hz en calidad media (y responde a dirty)', async () => {
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = crearMockDomCanvas();
+    const THREE = await import('three/webgpu');
+    const { MarOceanico } = await cargar('js/mar-oceanico.js');
+    const rend = new THREE.WebGPURenderer();
+    rend.hasFeature = () => false;
+    rend.hasCompatibility = () => true;
+    rend.getRenderTarget = () => null;
+    rend.setRenderTarget = () => {};
+    rend.getClearColor = c => c.set(0);
+    rend.getClearAlpha = () => 1;
+    rend.setClearColor = () => {};
+    rend.clear = () => {};
+    rend.getMaxAnisotropy = () => 4;
+
+    const mar = new MarOceanico(rend, { calidad: 'media' });
+    assert.strictEqual(mar.mesh.geometry, mar.mallas[1], 'media debe iniciar con mallas[1] (128)');
+    assert.ok(Math.abs(mar.u.uMalla.value.y - (2 * Math.PI) / 128) < 1e-6, 'uMalla.y debe corresponder a 128');
+
+    let llamadas = 0;
+    mar.sim.dirty = false;
+    mar.sim.update = () => { llamadas++; mar.sim.dirty = false; };
+    const cam = new THREE.PerspectiveCamera();
+    cam.position.set(0, 5, 0);
+
+    mar.actualizar(0.016, cam);
+    assert.strictEqual(llamadas, 1, 'primer fotograma debe inicializar la simulación');
+    assert.strictEqual(mar.mesh.geometry, mar.mallas[1], 'en media debe mantener malla 128 incluso cerca del agua');
+
+    mar.actualizar(0.016, cam);
+    mar.actualizar(0.016, cam);
+    assert.strictEqual(llamadas, 1, 'no debe ejecutar sim.update antes de acumular 50 ms');
+
+    mar.actualizar(0.02, cam);
+    assert.strictEqual(llamadas, 2, 'debe ejecutar sim.update al alcanzar >= 50 ms acumulados');
+
+    mar.sim.dirty = true;
+    mar.actualizar(0.005, cam);
+    assert.strictEqual(llamadas, 3, 'sim.dirty=true debe forzar sim.update inmediato');
+
+    mar.dispose();
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+  }
+});
+
+test('guardias de sombras WebGPU, pradera media y SSAO prePass en código fuente', () => {
+  const escenaSrc = fs.readFileSync(path.join(RAIZ, 'js/escena-3d.js'), 'utf8');
+  assert.match(escenaSrc, /sm\.autoUpdate = sombrasAuto;\s*\n\s*sm\.needsUpdate = false;/, 'Escena3D.render debe limpiar sm.needsUpdate');
+  assert.match(escenaSrc, /!sombrasAuto && sombrasPedidas/, 'Escena3D.render debe usar sombrasPedidas');
+  assert.match(escenaSrc, /this\.agua === this\.marOceanico\.mesh && this\.agua\.visible && this\.gTerreno\.visible/, 'marOceanico debe comprobar gTerreno.visible');
+  assert.match(escenaSrc, /new MarOceanico\(this\.renderer, \{ tiempo: this\.tiempoAgua, calidad: this\.o\.calidad \}\)/, 'Escena3D debe pasar calidad a MarOceanico');
+  assert.match(escenaSrc, /this\._obtenerAnimables\(\)/, 'Escena3D.actualizar debe cachear animables');
+
+  const rendSrc = fs.readFileSync(path.join(RAIZ, 'js/rendimiento.js'), 'utf8');
+  assert.match(rendSrc, /sombras:\s*v\s*=>\s*\{\s*r\.shadowMap\.autoUpdate\s*=\s*v;\s*r\.shadowMap\.needsUpdate\s*=\s*v;\s*\}/, 'rendimiento.js debe actualizar shadowMap.needsUpdate');
+
+  const praderaSrc = fs.readFileSync(path.join(RAIZ, 'js/pradera.js'), 'utf8');
+  assert.match(praderaSrc, /const SOMBRA = \{ baja: 0, media: 0, alta: 32 \};/, 'Pradera no debe proyectar sombras de hierba en media');
+  assert.match(praderaSrc, /const LOTE_CERCA = 2, LOTE_LEJOS = 4;/, 'Pradera debe usar LOTE_CERCA = 2');
+
+  const postSrc = fs.readFileSync(path.join(RAIZ, 'js/postprocesado.js'), 'utf8');
+  assert.match(postSrc, /this\.prePass\.setResolutionScale\(escalaSsao\)/, 'SSAO prePass debe escalarse a la resolución de SSAO');
+});

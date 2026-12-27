@@ -79,6 +79,9 @@ export class MarOceanico {
   constructor(renderer, opts) {
     opts = opts || {};
     this.renderer = renderer;
+    this.calidad = opts.calidad || 'media';
+    this._dtSim = 0;
+    this._simIniciado = false;
     this.params = defaultOceanParams();
     this.params.fetchKm = 60;
     this.sim = new OceanSim(renderer, this.params);
@@ -100,7 +103,7 @@ export class MarOceanico {
       uLongitudes: uniform(lon),
       ...fondo,
       uAmortigua: uniform(new THREE.Vector2(22, 0.55)),
-      uMalla: uniform(new THREE.Vector2(1, (2 * Math.PI) / 256)),
+      uMalla: uniform(new THREE.Vector2(1, (2 * Math.PI) / (this.calidad === 'alta' ? 256 : 128))),
       uSomero: uniform(new THREE.Color(opts.colorSomero || '#3f8f8a')),
       uHondo: uniform(new THREE.Color(opts.colorHondo || '#0b2e3d')),
       uDirSol: uniform(new THREE.Vector3(0.3, 0.8, 0.3)),
@@ -204,7 +207,7 @@ export class MarOceanico {
 
     this.material = m;
     this.mallas = [mallaPolar(256), mallaPolar(128)];
-    this.mesh = new THREE.Mesh(this.mallas[0], m);
+    this.mesh = new THREE.Mesh(this.mallas[this.calidad === 'alta' ? 0 : 1], m);
     this.mesh.frustumCulled = false;
     this.mesh.receiveShadow = true;
     this.mesh.name = 'agua';
@@ -239,19 +242,28 @@ export class MarOceanico {
   }
 
   actualizar(dt, camara) {
-    const r = this.renderer;
-    const prev = r.getRenderTarget(), xr = r.xr && r.xr.enabled;
-    if (r.xr) r.xr.enabled = false;
-    this.sim.update(Math.min(dt, 0.1));
-    r.setRenderTarget(prev);
-    if (r.xr) r.xr.enabled = xr;
-    const u = this.u, s = this.sim;
-    u.uDisp0.value = s.displacement[0]; u.uDisp1.value = s.displacement[1]; u.uDisp2.value = s.displacement[2];
-    u.uSlope0.value = s.slope[0]; u.uSlope1.value = s.slope[1]; u.uSlope2.value = s.slope[2]; u.uSlope3.value = s.slope[3];
+    this._dtSim += Math.min(Math.max(dt || 0, 0), 0.1);
+    const intervalo = this.calidad === 'alta' ? (1 / 30) : (1 / 20);
+    if (!this._simIniciado || this.sim.dirty || this._dtSim >= intervalo) {
+      const r = this.renderer;
+      const prev = r.getRenderTarget(), xr = r.xr && r.xr.enabled;
+      if (r.xr) r.xr.enabled = false;
+      this.sim.update(Math.min(this._dtSim, 0.15));
+      r.setRenderTarget(prev);
+      if (r.xr) r.xr.enabled = xr;
+      this._dtSim = 0;
+      this._simIniciado = true;
+      const u = this.u, s = this.sim;
+      u.uDisp0.value = s.displacement[0]; u.uDisp1.value = s.displacement[1]; u.uDisp2.value = s.displacement[2];
+      u.uSlope0.value = s.slope[0]; u.uSlope1.value = s.slope[1]; u.uSlope2.value = s.slope[2]; u.uSlope3.value = s.slope[3];
+    }
     if (camara) {
+      const u = this.u;
       const alto = Math.abs(camara.position.y - this.mesh.position.y);
       u.uMalla.value.x = Math.max(1, alto / 2);
-      const gruesa = +(alto > 60 * (this.mesh.geometry === this.mallas[1] ? 0.85 : 1.15));
+      const gruesa = this.calidad !== 'alta'
+        ? 1
+        : +(alto > 60 * (this.mesh.geometry === this.mallas[1] ? 0.85 : 1.15));
       this.mesh.geometry = this.mallas[gruesa];
       u.uMalla.value.y = (2 * Math.PI) / (256 >> gruesa);
     }

@@ -957,11 +957,6 @@ export function setPackPBR(pack, biomaEscenario) {
 
 export function getPackPBRActual() { return packPBRActual; }
 
-export function hayPBRCargando() {
-  for (const e of cachePBR.values()) if (e && e.estado === 'cargando') return true;
-  return false;
-}
-
 export function estadoPolyHaven() {
   let loc = 0, ph = 0, idb = 0, total = 0;
   for (const e of cachePBR.values()) {
@@ -1109,6 +1104,12 @@ export function cargarCatalogoPolyHaven() {
 
 const cachePHId = new Map();
 const cacheMatPH = new Map();
+
+export function hayPBRCargando() {
+  for (const e of cachePBR.values()) if (e && e.estado === 'cargando') return true;
+  for (const e of cachePHId.values()) if (e && e.estado === 'cargando') return true;
+  return false;
+}
 
 // Carga cualquier textura PBR por ID: primero desde assets/texturas/pbr/ (local), con respaldo IDB/red solo para IDs externos
 export function cargarSetPolyHavenPorId(assetId, alActualizar, fallbackCategoria) {

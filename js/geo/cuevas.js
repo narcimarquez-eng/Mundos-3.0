@@ -1797,14 +1797,7 @@ export function crearCuevaReal(el, ctx) {
       0.12,
       mBoca.z + inZ * profObj
     );
-    if (idxBoca === 0 && luzPuerta > 0.1) {
-      spot.castShadow = true;
-      spot.shadow.mapSize.set(512, 512);
-      spot.shadow.bias = -0.0012;
-      spot.shadow.normalBias = 0.06;
-      spot.shadow.camera.near = Math.max(2.0, offsetExt * 0.55);
-      spot.shadow.camera.far = distSpot;
-    }
+    spot.castShadow = false;
     g.add(spot, spot.target);
 
     // Rebote suave del cielo sobre el suelo del umbral (bajo y adentrado para que no ilumine artificialmente las piedras del arco)

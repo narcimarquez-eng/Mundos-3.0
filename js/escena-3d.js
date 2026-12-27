@@ -2902,60 +2902,143 @@ export class Escena3D {
     }
   }
 
-  // Presupuesto dinámico de luces puntuales/foco activas para no exceder jamás MAX_FRAGMENT_UNIFORM_VECTORS (256) en WebGL
+  // Pool fijo de luces proxy puntuales/foco: WebGPURenderer incluye `light.id` en LightsNode.customCacheKey(),
+  // así que alternar .visible entre distintas luces al moverse recompilaría todos los shaders en mitad del recorrido.
+  // Las luces reales quedan en layer 0 (invisibles para el render pero con su .visible intacto) y sus valores se
+  // copian cada fotograma a los slots fijos del pool, manteniendo invariable la clave de LightsNode.
   _aplicarPresupuestoLuces(camara) {
     if (!this.scene) return;
     const ahora = this.reloj || 0;
-    if (this._lucesDinamicasSucias || !this._lucesPuntuales || !this._lucesSpot || (ahora - (this._tScanLuces || -9) > 1.5)) {
+    if (this._lucesDinamicasSucias || !this._fuentesPuntuales || !this._fuentesSpot || (ahora - (this._tScanLuces || -9) > 1.5)) {
       const pts = [];
       const spots = [];
       this.scene.traverse(o => {
-        if (o.isPointLight) pts.push(o);
-        else if (o.isSpotLight) spots.push(o);
+        if (o.userData && o.userData._esProxyLuz) return;
+        if (o.isPointLight) { o.layers.mask = 0; pts.push(o); }
+        else if (o.isSpotLight) { o.layers.mask = 0; spots.push(o); }
       });
-      this._lucesPuntuales = pts;
-      this._lucesSpot = spots;
+      this._fuentesPuntuales = pts;
+      this._fuentesSpot = spots;
       this._lucesDinamicasSucias = false;
       this._tScanLuces = ahora;
     }
-    // Cada luz se calcula en todos los píxeles, alcance o no. Una app puede pedir un tope menor con `o.maxLuces`
-    // (cambiarlo en marcha obliga a recompilar los materiales: mejor fijarlo al cargar).
-    const MAX_PT = Number.isFinite(this.o.maxLuces) ? Math.max(0, this.o.maxLuces) : 10;
-    const MAX_SP = 2;
-    const pts = this._lucesPuntuales;
-    const spots = this._lucesSpot;
-    if (pts.length <= MAX_PT && spots.length <= MAX_SP) {
-      for (let i = 0; i < pts.length; i++) pts[i].visible = true;
-      for (let i = 0; i < spots.length; i++) spots[i].visible = true;
-      return;
+
+    const pts = this._fuentesPuntuales;
+    const spots = this._fuentesSpot;
+    const tieneTope = Number.isFinite(this.o.maxLuces);
+    const maxPt = tieneTope ? Math.max(0, this.o.maxLuces) : (this.o.calidad === 'baja' ? 4 : 6);
+    const metaPt = tieneTope ? maxPt : Math.min(maxPt, pts.length);
+    const metaSp = Math.min(2, spots.length);
+
+    const padre = this.raiz || this.scene;
+    if (!this._poolPuntuales) this._poolPuntuales = [];
+    if (!this._poolSpots) this._poolSpots = [];
+
+    while (this._poolPuntuales.length < metaPt) {
+      const pl = new THREE.PointLight('#ffffff', 0, 0.01, 2);
+      pl.name = 'proxy-point-' + this._poolPuntuales.length;
+      pl.castShadow = false;
+      pl.layers.mask = 1;
+      pl.visible = true;
+      pl.position.set(0, -99999, 0);
+      pl.userData._esProxyLuz = true;
+      padre.add(pl);
+      this._poolPuntuales.push(pl);
     }
+    while (this._poolPuntuales.length > metaPt) {
+      const pl = this._poolPuntuales.pop();
+      if (pl.parent) pl.parent.remove(pl);
+    }
+
+    while (this._poolSpots.length < metaSp) {
+      const sl = new THREE.SpotLight('#ffffff', 0, 0.01, Math.PI * 0.25, 0.5, 2);
+      sl.name = 'proxy-spot-' + this._poolSpots.length;
+      sl.castShadow = false;
+      sl.layers.mask = 1;
+      sl.visible = true;
+      sl.position.set(0, -99999, 0);
+      sl.target.position.set(0, -100000, 0);
+      sl.userData._esProxyLuz = true;
+      sl.target.userData._esProxyLuz = true;
+      padre.add(sl, sl.target);
+      this._poolSpots.push(sl);
+    }
+    while (this._poolSpots.length > metaSp) {
+      const sl = this._poolSpots.pop();
+      if (sl.target && sl.target.parent) sl.target.parent.remove(sl.target);
+      if (sl.parent) sl.parent.remove(sl);
+    }
+
+    // Compatible con js/interiores.js (conserva el mismo conjunto de luces activas al entrar en mazmorras)
+    this._lucesPuntuales = this._poolPuntuales;
+    this._lucesSpot = this._poolSpots;
+
     if (!this._vTmpLuz) this._vTmpLuz = new THREE.Vector3();
     const vTmp = this._vTmpLuz;
     const cp = camara ? camara.position : null;
+    const esActiva = l => { for (let p = l; p; p = p.parent) if (!p.visible) return false; return true; };
 
-    const priorizar = (lista, limite) => {
-      if (lista.length <= limite) {
-        for (let i = 0; i < lista.length; i++) lista[i].visible = true;
-        return;
-      }
+    const seleccionar = (fuentes, limite) => {
+      if (limite <= 0 || !fuentes.length) return [];
       const cand = [];
-      for (let i = 0; i < lista.length; i++) {
-        const l = lista[i];
-        if (l.intensity <= 0.005) { l.visible = false; continue; }
+      for (let i = 0; i < fuentes.length; i++) {
+        const l = fuentes[i];
+        if (l.intensity <= 0.005 || !esActiva(l)) continue;
         l.getWorldPosition(vTmp);
         const d2 = cp ? vTmp.distanceToSquared(cp) : 0;
         const alc = Math.max(8, l.distance || 24);
-        // Puntuación: prioriza luces dentro de su alcance y cercanas a la cámara
         const score = d2 / (alc * alc * 0.35 + 16);
-        cand.push({ l, score });
+        cand.push({ l, score, wx: vTmp.x, wy: vTmp.y, wz: vTmp.z });
       }
-      cand.sort((a, b) => a.score - b.score);
-      for (let i = 0; i < cand.length; i++) {
-        cand[i].l.visible = i < limite;
-      }
+      if (cand.length > 1) cand.sort((a, b) => a.score - b.score);
+      return cand;
     };
-    priorizar(pts, MAX_PT);
-    priorizar(spots, MAX_SP);
+
+    const candPt = seleccionar(pts, this._poolPuntuales.length);
+    for (let i = 0; i < this._poolPuntuales.length; i++) {
+      const dst = this._poolPuntuales[i];
+      if (i < candPt.length) {
+        const c = candPt[i], src = c.l;
+        dst.color.copy(src.color);
+        dst.intensity = src.intensity;
+        dst.distance = src.distance;
+        dst.decay = src.decay;
+        dst.position.set(c.wx, c.wy, c.wz);
+      } else {
+        dst.intensity = 0;
+        dst.distance = 0.01;
+        dst.position.set(0, -99999, 0);
+      }
+      dst.updateMatrixWorld();
+    }
+
+    const candSp = seleccionar(spots, this._poolSpots.length);
+    for (let i = 0; i < this._poolSpots.length; i++) {
+      const dst = this._poolSpots[i];
+      if (i < candSp.length) {
+        const c = candSp[i], src = c.l;
+        dst.color.copy(src.color);
+        dst.intensity = src.intensity;
+        dst.distance = src.distance;
+        dst.decay = src.decay;
+        dst.angle = src.angle;
+        dst.penumbra = src.penumbra;
+        dst.position.set(c.wx, c.wy, c.wz);
+        if (src.target) {
+          src.target.getWorldPosition(vTmp);
+          dst.target.position.copy(vTmp);
+        } else {
+          dst.target.position.set(c.wx, c.wy - 1, c.wz);
+        }
+      } else {
+        dst.intensity = 0;
+        dst.distance = 0.01;
+        dst.position.set(0, -99999, 0);
+        dst.target.position.set(0, -100000, 0);
+      }
+      dst.updateMatrixWorld();
+      dst.target.updateMatrixWorld();
+    }
   }
 
   _asegurarPost(camara) {
@@ -2969,6 +3052,22 @@ export class Escena3D {
       vignette: f.post && perf.vignette
     });
     this.post.actualizarAtmosfera(this._dia, this._ocaso, this._calidezTarde, this._mediodia);
+  }
+
+  // Selecciona una malla representativa de cada combinación de material, atributos de geometría y opciones de dibujo
+  _muestraPipelines() {
+    const muestra = new Map(), vistos = new Set();
+    this.scene.traverseVisible(o => {
+      if (!o.isMesh || !o.material) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      const matKey = mats.map(m => m ? m.uuid : '').join('+');
+      const attrKey = o.geometry && o.geometry.attributes ? Object.keys(o.geometry.attributes).sort().join('+') : '';
+      const clave = [matKey, attrKey, o.isInstancedMesh ? 1 : 0, o.instanceColor ? 1 : 0, o.isSkinnedMesh ? 1 : 0, o.castShadow ? 1 : 0, o.receiveShadow ? 1 : 0].join('|');
+      if (vistos.has(clave)) return;
+      vistos.add(clave);
+      muestra.set(o, { mascara: o.layers.mask, recorte: o.frustumCulled });
+    });
+    return muestra;
   }
 
   // Deja la escena lista para dibujarse sin tirones, cediendo el paso al navegador (la página no se congela):
@@ -2991,7 +3090,7 @@ export class Escena3D {
       await new Promise(r => setTimeout(r, 15));
     }
     for (const fin = performance.now() + Math.min(6000, maximo); this.animales.pendientes && performance.now() < fin;) { this.animales.actualizar(0.02, camara); await new Promise(r => setTimeout(r, 15)); }
-    await this._escenaCompleta(camara, Math.min(10000, maximo));
+    await this._escenaCompleta(camara, Math.min(6000, maximo));
     const retirarHierba = this.pradera.muestras ? this.pradera.muestras() : null;
     if (this.pradera.plantas && this.pradera.plantas.densidad(this.esc)) await this.pradera.plantas.preparar(ceder);
     if (this.o.recorteLejano && !this.o.editor) aligerarSombras(this.gElementos);
@@ -3000,11 +3099,12 @@ export class Escena3D {
     this._aplicarPresupuestoLuces(camara);
     this._asegurarPost(camara);
     this.scene.updateMatrixWorld();
-    // El programa depende de adónde se dibuja (con efectos, a un búfer sin corrección de color): se compila para ese
-    // (sin efectos pero con agua realista, para el búfer del agua, que es quien dibuja la escena)
+    // El programa depende de adónde se dibuja (con efectos, a scenePass HalfFloat sin toneMapping/sRGB;
+    // sin efectos pero con agua realista, para el búfer del agua, que es quien dibuja la escena)
     const r = this.renderer, antes = r.getRenderTarget(), w = this.lagosWatery, conEfectos = this.post.usaComposer();
+    const usarTargetPost = !!(conEfectos && !this.post.o.ssao && this.post.scenePass && this.post.scenePass.renderTarget);
     const bufferAgua = !conEfectos && w && (w.activos.length || w._lamina) ? new THREE.RenderTarget(1, 1, { type: THREE.HalfFloatType }) : null;
-    if (bufferAgua) r.setRenderTarget(bufferAgua);
+    const tmAntes = r.toneMapping, csAntes = r.outputColorSpace;
     // El agua clásica de los lagos realistas está oculta, pero saldrá cuando un monte los tape: se prepara también
     const conAgua = w && w.estado === 'listo' && w.activos.length;
     if (conAgua) w._mostrarClasicos(new Set());
@@ -3019,10 +3119,26 @@ export class Escena3D {
     const cola = new ColaTexturas(texturas); // las fotos se van descomprimiendo mientras se compila
     // compile() también compila lo oculto: los otros cielos no van a salir, se dejan fuera
     this.scene.traverse(o => { if (o.isMesh && !o.visible && (o.renderOrder <= -500 || o === this.cielo) && o.material) cielos.push([o, o.material]); });
-    let listos;
+    const muestra = this._muestraPipelines();
     for (const [o] of cielos) o.material = null;
-    try { listos = typeof r.compileAsync === 'function' ? r.compileAsync(this.scene, camara) : Promise.resolve(); } finally { r.setRenderTarget(antes); for (const [o, m] of cielos) o.material = m; }
-    await Promise.race([listos, new Promise(res => setTimeout(res, maximo))]);
+    for (const o of muestra.keys()) { o.frustumCulled = false; o.layers.enable(0); }
+    if (usarTargetPost) {
+      r.setRenderTarget(this.post.scenePass.renderTarget);
+      r.toneMapping = THREE.NoToneMapping;
+      r.outputColorSpace = THREE.LinearSRGBColorSpace;
+    } else if (bufferAgua) {
+      r.setRenderTarget(bufferAgua);
+    }
+    try {
+      const listos = typeof r.compileAsync === 'function' ? r.compileAsync(this.scene, camara) : Promise.resolve();
+      await Promise.race([listos, new Promise(res => setTimeout(res, maximo))]);
+    } finally {
+      r.toneMapping = tmAntes;
+      r.outputColorSpace = csAntes;
+      r.setRenderTarget(antes);
+      for (const [o, a] of muestra) { o.layers.mask = a.mascara; o.frustumCulled = a.recorte; }
+      for (const [o, m] of cielos) o.material = m;
+    }
     if (bufferAgua) bufferAgua.dispose();
     fase('programas');
 
@@ -3054,15 +3170,7 @@ export class Escena3D {
   // Un fotograma que no se ve: pasa por la gráfica una malla de cada material, también las que ahora quedan fuera de
   // cuadro, sin dibujar ningún triángulo. Compila lo que compile() no alcanza (los programas de las sombras y los del agua)
   _calentar(camara) {
-    const r = this.renderer, muestra = new Map(), vistos = new Set();
-    this.scene.traverseVisible(o => {
-      if (!o.isMesh || !o.material) return;
-      const m = Array.isArray(o.material) ? o.material[0] : o.material;
-      const clave = [m.uuid, o.isInstancedMesh ? 1 : 0, o.instanceColor ? 1 : 0, o.isSkinnedMesh ? 1 : 0, o.castShadow ? 1 : 0, o.receiveShadow ? 1 : 0].join();
-      if (vistos.has(clave)) return;
-      vistos.add(clave);
-      muestra.set(o, { mascara: o.layers.mask, recorte: o.frustumCulled });
-    });
+    const r = this.renderer, muestra = this._muestraPipelines();
     const dibujar = typeof r.renderBufferDirect === 'function' ? r.renderBufferDirect : null;
     try {
       for (const o of muestra.keys()) { o.frustumCulled = false; o.layers.enable(0); }

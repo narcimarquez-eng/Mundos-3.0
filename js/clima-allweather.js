@@ -169,6 +169,7 @@ export class ClimaAllWeather {
       .then(m => m.createWeatherSky({ scene: escena.scene, renderer, camera: camara, quality: calidad }))
       .then(cielo => {
         if (!this._cieloPromesa) { cielo.dispose(); return null; } // se desactivó mientras cargaba
+        this._cieloPromesa = null;
         this.cielo = cielo; this._cieloCamara = camara;
         return cielo;
       })

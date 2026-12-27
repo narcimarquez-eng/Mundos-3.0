@@ -426,14 +426,93 @@ test('preparar espera descargas pendientes (_cargando, climaAW, suelos, PBR) y r
   assert.strictEqual(hayPBRCargando(), false);
 
   const escenaSrc = fs.readFileSync(path.join(RAIZ, 'js/escena-3d.js'), 'utf8');
-  assert.match(escenaSrc, /await this\._escenaCompleta\(camara, Math\.min\(10000, maximo\)\)/, '_escenaCompleta debe permitir hasta 10 s para redes móviles');
+  assert.match(escenaSrc, /await this\._escenaCompleta\(camara, Math\.min\(6000, maximo\)\)/, '_escenaCompleta debe limitar la espera a 6 s');
   for (const guarda of ['this._cargando', 'this.climaAW._cieloPromesa', 'this.suelos.cargando', 'hayPBRCargando()']) {
     assert.ok(escenaSrc.includes(guarda), `_escenaCompleta debe comprobar ${guarda}`);
   }
+  assert.match(escenaSrc, /r\.setRenderTarget\(this\.post\.scenePass\.renderTarget\)/, 'compileAsync debe precompilar en scenePass.renderTarget');
+
+  const climaSrc = fs.readFileSync(path.join(RAIZ, 'js/clima-allweather.js'), 'utf8');
+  assert.match(climaSrc, /if \(!this\._cieloPromesa\) \{ cielo\.dispose\(\); return null; \}[\s\S]{0,80}this\._cieloPromesa = null;/, 'activarCielo debe limpiar _cieloPromesa al resolver');
+
+  const cuevasSrc = fs.readFileSync(path.join(RAIZ, 'js/geo/cuevas.js'), 'utf8');
+  assert.match(cuevasSrc, /spot\.castShadow = false;/, 'la boca de la cueva no debe proyectar sombra extra en el mundo');
 
   const suelosSrc = fs.readFileSync(path.join(RAIZ, 'js/suelos.js'), 'utf8');
   assert.match(suelosSrc, /get cargando\(\)\s*\{\s*return enCurso;\s*\}/, 'suelos debe exponer get cargando()');
 
   const rendSrc = fs.readFileSync(path.join(RAIZ, 'js/rendimiento.js'), 'utf8');
   assert.match(rendSrc, /framesCal >= 3/, 'rendimiento.js debe calentar al menos 3 fotogramas por parada');
+});
+
+test('pool fijo de luces proxy mantiene los mismos light.id al mover la cámara (cero recompilaciones WebGPU)', async () => {
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  try {
+    const THREE = await import('three/webgpu');
+    THREE.TSL = await import('three/tsl');
+    const E = require(path.join(RAIZ, 'js/escenario-core.js'));
+    globalThis.window = { THREE, Escenario: E };
+    globalThis.document = crearMockDomCanvas();
+    const { Escena3D } = await cargar('js/escena-3d.js');
+
+    const scene = new THREE.Scene();
+    const raiz = new THREE.Group();
+    scene.add(raiz);
+
+    const fuentesPt = [];
+    for (let i = 0; i < 10; i++) {
+      const l = new THREE.PointLight(i < 5 ? '#ff8822' : '#33ccff', 20 + i, 30, 2);
+      l.position.set(i < 5 ? i * 2 : 200 + (i - 5) * 2, 2, 0);
+      raiz.add(l);
+      fuentesPt.push(l);
+    }
+    const fuentesSp = [];
+    for (let i = 0; i < 2; i++) {
+      const s = new THREE.SpotLight(i === 0 ? '#fff0cc' : '#88aaff', 50 + i * 10, 40, 0.5, 0.4, 1.5);
+      s.position.set(i === 0 ? 4 : 204, 5, 0);
+      s.target.position.set(i === 0 ? 10 : 210, 0, 0);
+      raiz.add(s, s.target);
+      fuentesSp.push(s);
+    }
+    scene.updateMatrixWorld(true);
+
+    const ctx = { scene, raiz, o: { maxLuces: 4, calidad: 'media' }, reloj: 0 };
+    const cam = new THREE.PerspectiveCamera();
+    cam.position.set(0, 2, 0);
+
+    Escena3D.prototype._aplicarPresupuestoLuces.call(ctx, cam);
+
+    for (const l of fuentesPt) {
+      assert.strictEqual(l.layers.mask, 0, 'PointLight fuente debe quedar en layer 0');
+      assert.strictEqual(l.visible, true, 'PointLight fuente conserva .visible');
+    }
+    for (const s of fuentesSp) {
+      assert.strictEqual(s.layers.mask, 0, 'SpotLight fuente debe quedar en layer 0');
+      assert.strictEqual(s.visible, true, 'SpotLight fuente conserva .visible');
+    }
+    assert.strictEqual(ctx._poolPuntuales.length, 4);
+    assert.strictEqual(ctx._poolSpots.length, 2);
+    for (const p of ctx._poolPuntuales) assert.strictEqual(p.layers.mask, 1);
+
+    const refsAntes = ctx._poolPuntuales.slice();
+    const idsAntes = refsAntes.map(p => p.id);
+    const spotIdsAntes = ctx._poolSpots.map(s => s.id);
+    assert.ok(ctx._poolPuntuales.every(p => p.position.x < 20), 'cerca de x=0 debe copiar las 4 luces cercanas a 0');
+
+    // Mover cámara a x=200: deben mantenerse exactamente los mismos objetos/IDs de proxy pero con datos de x=200
+    cam.position.set(200, 2, 0);
+    Escena3D.prototype._aplicarPresupuestoLuces.call(ctx, cam);
+
+    assert.deepStrictEqual(ctx._poolPuntuales, refsAntes, 'las referencias de proxies no deben cambiar');
+    assert.deepStrictEqual(ctx._poolPuntuales.map(p => p.id), idsAntes, 'los light.id de proxies deben ser invariables');
+    assert.deepStrictEqual(ctx._poolSpots.map(s => s.id), spotIdsAntes, 'los light.id de spots deben ser invariables');
+    assert.ok(ctx._poolPuntuales.every(p => p.position.x >= 200 && p.position.x <= 208), 'cerca de x=200 debe copiar las 4 luces de x=200');
+    assert.strictEqual(ctx._poolPuntuales[0].color.getHexString(), '33ccff');
+    assert.strictEqual(ctx._poolSpots[0].position.x, 204);
+    assert.strictEqual(ctx._poolSpots[0].target.position.x, 210);
+  } finally {
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+  }
 });

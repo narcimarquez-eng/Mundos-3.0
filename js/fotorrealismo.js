@@ -957,6 +957,11 @@ export function setPackPBR(pack, biomaEscenario) {
 
 export function getPackPBRActual() { return packPBRActual; }
 
+export function hayPBRCargando() {
+  for (const e of cachePBR.values()) if (e && e.estado === 'cargando') return true;
+  return false;
+}
+
 export function estadoPolyHaven() {
   let loc = 0, ph = 0, idb = 0, total = 0;
   for (const e of cachePBR.values()) {

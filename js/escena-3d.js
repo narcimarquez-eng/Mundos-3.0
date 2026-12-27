@@ -50,7 +50,7 @@ import {
   crearLuzRebote, direccionSolRasante, actualizarLuzRebote,
   SistemaSombrasCascada, MonitorFPS,
   categoriaDeTextura, asegurarUV2, vincularMaterialPBR, estadoPolyHaven,
-  setPackPBR, limpiarCachePolyHaven,
+  setPackPBR, limpiarCachePolyHaven, hayPBRCargando,
   POLYHAVEN_CURADOS, urlMiniaturaPolyHaven, cargarCatalogoPolyHaven, crearMaterialPolyHaven,
   crearCajaBiselada, crearSombraContactoAO,
   calcularDensidadFogExp2, crearAtmosferaVolumetrica, actualizarAtmosferaVolumetrica,
@@ -2991,7 +2991,7 @@ export class Escena3D {
       await new Promise(r => setTimeout(r, 15));
     }
     for (const fin = performance.now() + Math.min(6000, maximo); this.animales.pendientes && performance.now() < fin;) { this.animales.actualizar(0.02, camara); await new Promise(r => setTimeout(r, 15)); }
-    await this._escenaCompleta(camara, Math.min(4000, maximo));
+    await this._escenaCompleta(camara, Math.min(10000, maximo));
     const retirarHierba = this.pradera.muestras ? this.pradera.muestras() : null;
     if (this.pradera.plantas && this.pradera.plantas.densidad(this.esc)) await this.pradera.plantas.preparar(ceder);
     if (this.o.recorteLejano && !this.o.editor) aligerarSombras(this.gElementos);
@@ -3041,7 +3041,12 @@ export class Escena3D {
     for (let n = -1, quieta = 0; quieta < 6 && performance.now() < fin;) {
       this.actualizar(0.05, camara);
       const m = cuantos(), sembrando = this.o.pradera !== false && this.pradera._pendiente;
-      quieta = m === n && !sembrando && !(this.lagosWatery && this.lagosWatery.estado === 'cargando') ? quieta + 1 : 0;
+      const cargandoRed = (this._cargando || 0) > 0
+        || !!(this.climaAW && this.climaAW._cieloPromesa)
+        || !!(this.suelos && this.suelos.cargando > 0)
+        || !!(this.lagosWatery && this.lagosWatery.estado === 'cargando')
+        || hayPBRCargando();
+      quieta = m === n && !sembrando && !cargandoRed ? quieta + 1 : 0;
       n = m;
       await new Promise(r => setTimeout(r, sembrando ? 0 : 40));
     }

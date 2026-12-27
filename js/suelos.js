@@ -189,30 +189,36 @@ export function cargarSuelos(tam) {
     // Descarga las capas que falten. Las que comparten foto (tierra del suelo y de los caminos) llegan juntas, y cada
     // tanda sube la textura a la tarjeta una sola vez.
     const pedidas = new Map(); // foto → promesa
+    let enCurso = 0;
     const pedirCapas = async (indices, exigir) => {
-      const nuevas = [], espera = [];
-      for (const i of indices) {
-        if (!CAPAS[i]) continue;
-        const { foto, normal } = archivosCapa(CAPAS[i]);
-        if (pedidas.has(foto)) { espera.push(pedidas.get(foto)); continue; }
-        const p = Promise.all([cargarImagen(foto), normal ? cargarImagen(normal).catch(() => null) : null]);
-        pedidas.set(foto, p); espera.push(p);
-        nuevas.push([foto, p]);
-      }
-      let pintadas = 0;
-      for (const [foto, p] of nuevas) {
-        try {
-          const [im, nor] = await p;
-          CAPAS.forEach((c, i) => { if (archivosCapa(c).foto === foto) pintarCapa(i, im, nor); });
-          pintadas++;
-        } catch (e) {
-          pedidas.delete(foto); // se podrá reintentar
-          if (exigir) throw e;
-          console.warn('Textura del suelo:', e.message);
+      enCurso++;
+      try {
+        const nuevas = [], espera = [];
+        for (const i of indices) {
+          if (!CAPAS[i]) continue;
+          const { foto, normal } = archivosCapa(CAPAS[i]);
+          if (pedidas.has(foto)) { espera.push(pedidas.get(foto)); continue; }
+          const p = Promise.all([cargarImagen(foto), normal ? cargarImagen(normal).catch(() => null) : null]);
+          pedidas.set(foto, p); espera.push(p);
+          nuevas.push([foto, p]);
         }
+        let pintadas = 0;
+        for (const [foto, p] of nuevas) {
+          try {
+            const [im, nor] = await p;
+            CAPAS.forEach((c, i) => { if (archivosCapa(c).foto === foto) pintarCapa(i, im, nor); });
+            pintadas++;
+          } catch (e) {
+            pedidas.delete(foto); // se podrá reintentar
+            if (exigir) throw e;
+            console.warn('Textura del suelo:', e.message);
+          }
+        }
+        if (pintadas) { tex.needsUpdate = true; texNorm.needsUpdate = true; }
+        await Promise.allSettled(espera);
+      } finally {
+        enCurso--;
       }
-      if (pintadas) { tex.needsUpdate = true; texNorm.needsUpdate = true; }
-      await Promise.allSettled(espera);
     };
     await pedirCapas(CAPAS_BASE, true);
 
@@ -224,7 +230,7 @@ export function cargarSuelos(tam) {
       t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
       return (cacheCelda[i] = t);
     };
-    return { capas: tex, normales: texNorm, pedirCapas, atlasCelda };
+    return { capas: tex, normales: texNorm, pedirCapas, atlasCelda, get cargando() { return enCurso; } };
   })();
   promesa.catch(e => { console.warn('Texturas del suelo:', e); promesa = null; });
   return promesa;

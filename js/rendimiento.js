@@ -71,17 +71,19 @@ async function probar(estado, clave) {
   const dibujar = mundo.escena.render.bind(mundo.escena);
   mundo.escena.render = c => { dibujar(c); if (midiendo && tCpu) cpu.push(performance.now() - tCpu); };
   await new Promise((ok, mal) => {
-    let calentar = true;
+    let calentar = true, framesCal = 0;
     const quitar = mundo.alFotograma(() => {
       const t = performance.now(), dt = t - prev; prev = t;
       if (perdido) { quitar(); return mal(new Error('perdido')); }
       if (!desde) desde = t;
       let seg = (t - desde) / 1000;
       const dura = calentar ? Math.min(0.5, SEG) : SEG;
+      if (calentar) framesCal++;
       if (midiendo && !oculta && dt > 0) { ms.push(dt); porSitio[sitio].push(dt); }
       oculta = false;
-      if (seg >= dura) {
-        sitio++; desde = t; seg = 0; midiendo = false;
+      const listoPaso = seg >= dura && (!calentar || framesCal >= 3 || seg >= 3);
+      if (listoPaso) {
+        sitio++; desde = t; seg = 0; midiendo = false; framesCal = 0;
         if (sitio >= sitios.length) { if (!calentar) { quitar(); mundo.dibujar = false; return ok(); } calentar = false; sitio = 0; }
       }
       midiendo = !calentar && seg * 1000 >= DESCARTE;

@@ -419,3 +419,21 @@ test('guardias de sombras WebGPU, pradera media y SSAO prePass en código fuente
   assert.match(cuevasSrc, /const aCellAttr = mesh\.geometry\.attributes\.aCell;\s*\n\s*const aCellArr = aCellAttr \? aCellAttr\.array : null;/, 'cuevas.js debe comprobar si existe aCell');
   assert.match(cuevasSrc, /if \(aCellAttr\) aCellAttr\.needsUpdate = true;/, 'cuevas.js debe proteger aCell.needsUpdate');
 });
+
+test('preparar espera descargas pendientes (_cargando, climaAW, suelos, PBR) y rendimiento calienta ≥3 fotogramas', async () => {
+  const { hayPBRCargando } = await cargar('js/fotorrealismo.js');
+  assert.strictEqual(typeof hayPBRCargando, 'function');
+  assert.strictEqual(hayPBRCargando(), false);
+
+  const escenaSrc = fs.readFileSync(path.join(RAIZ, 'js/escena-3d.js'), 'utf8');
+  assert.match(escenaSrc, /await this\._escenaCompleta\(camara, Math\.min\(10000, maximo\)\)/, '_escenaCompleta debe permitir hasta 10 s para redes móviles');
+  for (const guarda of ['this._cargando', 'this.climaAW._cieloPromesa', 'this.suelos.cargando', 'hayPBRCargando()']) {
+    assert.ok(escenaSrc.includes(guarda), `_escenaCompleta debe comprobar ${guarda}`);
+  }
+
+  const suelosSrc = fs.readFileSync(path.join(RAIZ, 'js/suelos.js'), 'utf8');
+  assert.match(suelosSrc, /get cargando\(\)\s*\{\s*return enCurso;\s*\}/, 'suelos debe exponer get cargando()');
+
+  const rendSrc = fs.readFileSync(path.join(RAIZ, 'js/rendimiento.js'), 'utf8');
+  assert.match(rendSrc, /framesCal >= 3/, 'rendimiento.js debe calentar al menos 3 fotogramas por parada');
+});

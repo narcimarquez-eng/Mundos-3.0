@@ -344,7 +344,7 @@ export class Vegetacion {
     const hDirInst = normalize(vec3(aInst.x, 0.0, aInst.z.add(1e-5)));
     const vSolImp = varying(vec3(dot(derInst, uSol), uSol.y, dot(hDirInst, uSol)), 'vImpSol');
     const vLadoImp = varying(vec2(positionGeometry.x.mul(2.0), positionGeometry.y.mul(2.2).sub(1.2)), 'vImpLado');
-    const vUvImp = varying(vec2(frInst.add(positionGeometry.x).add(0.5).div(uF), positionGeometry.y), 'vImpUv');
+    const vUvImp = varying(vec2(frInst.add(positionGeometry.x).add(0.5).div(uF), float(1.0).sub(positionGeometry.y)), 'vImpUv');
     const vBrumaImp = varying(
       uBorde.y.greaterThan(0.0).and(max(abs(oInst.x), abs(oInst.z)).greaterThan(uBorde.x))
         .select(smoothstep(0.12, 0.95, length(aInst).div(max(uBorde.y, 1e-4))).mul(0.62), float(0.0)),

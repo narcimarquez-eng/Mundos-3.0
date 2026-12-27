@@ -9,7 +9,7 @@ import {
   positionLocal, positionGeometry,
   dot, sin, cos, fract, max, min, mix, smoothstep, length
 } from 'three/tsl';
-import { origenInstanciaTSL } from '../tsl-ayuda.js';
+import { origenInstanciaTSL, aplicarInstanciaTSL } from '../tsl-ayuda.js';
 import { plantCatalog, createPlantGeometry } from '../vendor/weedsjs/geometry.js';
 import { E, clamp, crearRnd } from './comun.js';
 import { HUELLAS, huellasTSL, centroHuellasTSL } from '../hierba-pisada.js';
@@ -105,12 +105,12 @@ export function materialPlanta(rugosidad, viento, tiempo, sombraLejana, especie,
     const dx = sin(fasePl).mul(kPl);
     const dz = cos(fasePl.mul(0.83).add(1.3)).mul(kPl).mul(0.6);
     const dy = kPl.mul(kPl).mul(-0.5);
-    return positionLocal.add(vec3(dx, dy, dz));
+    return positionGeometry.add(vec3(dx, dy, dz));
   })();
 
   const posPisada = huellasTSL(posConViento, uFlexPl);
   if (radio) {
-    m.positionNode = posPisada.mul(float(1.0).sub(smoothstep(uRadioPl.sub(5.0), uRadioPl, lejPlNode)));
+    m.positionNode = aplicarInstanciaTSL(posPisada.mul(float(1.0).sub(smoothstep(uRadioPl.sub(5.0), uRadioPl, lejPlNode))));
     m.colorNode = Fn(() => {
       const vc = vertexColor().rgb;
       const hojaPl = smoothstep(0.0, 0.25, vc.g.sub(max(vc.r, vc.b)).div(max(vc.g, 0.001)));
@@ -118,7 +118,7 @@ export function materialPlanta(rugosidad, viento, tiempo, sombraLejana, especie,
         .mul(mix(0.82, 1.14, fract(vLejPl.mul(7.7))));
     })();
   } else {
-    m.positionNode = posPisada;
+    m.positionNode = aplicarInstanciaTSL(posPisada);
   }
   _mats.set(k, m);
   return m;

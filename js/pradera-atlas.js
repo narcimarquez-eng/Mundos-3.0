@@ -2230,7 +2230,7 @@
 
     if (usaTSL) {
       const {
-        Fn, If, float, vec2, vec3, mat2, uniform, texture, varying,
+        Fn, If, float, vec2, vec3, vec4, mat2, uniform, texture, varying,
         attribute, referenceAttribute, uv, vertexColor,
         positionLocal, positionGeometry, modelWorldMatrix, normalViewGeometry,
         dot, normalize, length, floor, fract, sin, cos,
@@ -2280,9 +2280,10 @@
       const aRaiz = esGeo3D ? attribute('aRaiz', 'vec2') : null;
       const aCell = esGeo3D ? null : attribute('aCell', 'vec2');
 
+      const _refInst = referenceAttribute('instanceMatrix', 'mat4');
       const mInst = Fn((_, builder) => (
         (builder.object && builder.object.isInstancedMesh && builder.object.instanceMatrix)
-          ? referenceAttribute('instanceMatrix', 'mat4')
+          ? _refInst
           : modelWorldMatrix
       ))();
       const wPosG = mInst.element(3).xyz;
@@ -2306,8 +2307,8 @@
       const vAzX = esGeo3D ? varying(azB.x, 'vPradAzX') : float(0.5);
       const vSeca = esGeo3D ? varying(azB.z.lessThan(float(0.26).mul(azM2).mul(azM2)).select(float(1.0), float(0.0)), 'vPradSeca') : float(0.0);
 
-      mat.positionNode = Fn(() => {
-        const pos = positionLocal.toVar();
+      mat.positionNode = Fn((_, builder) => {
+        const pos = positionGeometry.toVar();
         const edgeF = sinFadeDistancia
           ? float(1.0).toVar()
           : smoothstep(uFadeInStart, uFadeInEnd, dHeroG)
@@ -2384,7 +2385,9 @@
           pos.x.addAssign(worldShift.x.mul(c2.y).sub(worldShift.y.mul(c2.x)).div(detXZ));
           pos.z.addAssign(c0.x.mul(worldShift.y).sub(c0.y.mul(worldShift.x)).div(detXZ));
         });
-        return pos;
+        return (builder.object && builder.object.isInstancedMesh && builder.object.instanceMatrix)
+          ? _refInst.mul(vec4(pos, 1.0)).xyz
+          : pos;
       })();
 
       const vUvAtlas = esGeo3D ? null : varying(aCell.mul(0.5).add(vec2(0.008)).add(uv().mul(0.484)), 'vPradUv');

@@ -10,7 +10,7 @@ import {
   smoothstep, distance, dFdx, dFdy, uv, uniform, texture,
   positionLocal, positionGeometry, cameraPosition
 } from 'three/tsl';
-import { normalSinGiroTSL, origenInstanciaTSL } from './tsl-ayuda.js';
+import { normalSinGiroTSL, origenInstanciaTSL, aplicarInstanciaTSL } from './tsl-ayuda.js';
 
 const E = window.Escenario;
 export const POR_DEFECTO = 0.5;
@@ -128,7 +128,7 @@ function crearMaterial(uTiempoRef, radio) {
     alphaTest: 0.42, side: THREE.DoubleSide, vertexColors: true,
     roughness: 0.86, metalness: 0, envMapIntensity: 0.8
   });
-  mat.positionNode = Fn(() => {
+  mat.positionNode = aplicarInstanciaTSL(Fn(() => {
     const oArb = origenInstanciaTSL();
     const fArb = uTiempoArb.mul(1.35).add(oArb.x.mul(0.23)).add(oArb.z.mul(0.19));
     const hArb = max(0.0, positionGeometry.y);
@@ -138,8 +138,8 @@ function crearMaterial(uTiempoRef, radio) {
     const lArb = distance(oArb.xz, cameraPosition.xz)
       .add(fract(sin(dot(oArb.xz, vec2(41.31, 17.77))).mul(9137.31)).mul(14.0));
     const escala = float(1.0).sub(smoothstep(uRadioArb.sub(12.0), uRadioArb, lArb));
-    return positionLocal.add(vec3(dx, 0.0, dz)).mul(escala);
-  })();
+    return positionGeometry.add(vec3(dx, 0.0, dz)).mul(escala);
+  })());
   const op = opacidadFollajeTSL(tMap, uv());
   mat.colorNode = op.color;
   mat.opacityNode = op.alpha;

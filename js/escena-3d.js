@@ -3377,7 +3377,7 @@ export class Escena3D {
     const u = this.terreno && this.terreno.material && this.terreno.material.userData.u;
     if (!u || !u.uMojada) return;
     const c4 = cauces.filter(c => !c.seca).sort((a, b) => b.ancho * b.escS - a.ancho * a.escS);
-    u.uMojada.value.forEach((v, i) => {
+    u.uMojada.array.forEach((v, i) => {
       const c = c4[i];
       if (!c) return v.set(0, 0, 0, -1e5);
       const lz = (c.zInicio + c.zPie) / 2 * c.escS;
@@ -4847,13 +4847,13 @@ export class Escena3D {
       const flagBoca = esMoria ? 2.0 : 1.0;
 
       // 1) Boca de entrada (siempre recortada limpia en la ladera)
-      const maxBocas = u.uCuevaPos.value.length;
+      const maxBocas = u.uCuevaPos.array.length;
       if (nBocas < maxBocas) {
         const wBoca = Math.max(3, p.ancho || 6.5) * s * 0.5;
         const hBoca = Math.max(2.5, p.alto || 5.0) * s;
         const profBoca = esp ? Math.min(esp.longitudTotal, Math.max(5.5 * s, wBoca * 1.4)) : Math.max(6, p.fondo || 18) * s;
-        u.uCuevaPos.value[nBocas].set(el.x, baseY, el.z, rot);
-        u.uCuevaDim.value[nBocas].set(wBoca, hBoca, profBoca, flagBoca);
+        u.uCuevaPos.array[nBocas].set(el.x, baseY, el.z, rot);
+        u.uCuevaDim.array[nBocas].set(wBoca, hBoca, profBoca, flagBoca);
         nBocas++;
       }
 
@@ -4865,8 +4865,8 @@ export class Escena3D {
         // La boca de salida apunta hacia afuera en dirección +t (inversa a entrada)
         const thetaOut = Math.atan2(bs.tx, -bs.tz);
         const rotSalida = rot - thetaOut + Math.PI;
-        u.uCuevaPos.value[nBocas].set(wx, baseY, wz, rotSalida);
-        u.uCuevaDim.value[nBocas].set(bs.halfW, bs.alto, Math.max(5.0 * s, bs.halfW * 1.4), flagBoca);
+        u.uCuevaPos.array[nBocas].set(wx, baseY, wz, rotSalida);
+        u.uCuevaDim.array[nBocas].set(bs.halfW, bs.alto, Math.max(5.0 * s, bs.halfW * 1.4), flagBoca);
         nBocas++;
       }
 
@@ -4882,11 +4882,11 @@ export class Escena3D {
           ultDist = m.dist;
           const wx = el.x + m.x * cs + m.z * sn;
           const wz = el.z - m.x * sn + m.z * cs;
-          u.uCuevaCamPos.value[nCams].set(wx, baseY, wz, m.halfW * 1.02);
+          u.uCuevaCamPos.array[nCams].set(wx, baseY, wz, m.halfW * 1.02);
           const rawH = (esMoria ? -1 : 1) * m.alto * 1.03;
-          const pack = u.uCuevaCamH.value[nCams >> 2];
+          const pack = u.uCuevaCamH.array[nCams >> 2];
           if (pack && typeof pack.setComponent === 'function') pack.setComponent(nCams & 3, rawH);
-          else u.uCuevaCamH.value[nCams] = rawH;
+          else u.uCuevaCamH.array[nCams] = rawH;
           nCams++;
         }
       }

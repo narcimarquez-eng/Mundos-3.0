@@ -128,7 +128,12 @@ function antes(r, o, _cam, camSombra, g, material) {
   if (!s.losetas) return;
   _frustum.setFromProjectionMatrix(_m.multiplyMatrices(camSombra.projectionMatrix, camSombra.matrixWorldInverse), camSombra.coordinateSystem, camSombra.reversedDepth);
   const l = tandas(s.losetas, caja => !cajaFuera(_frustum.planes, caja, o.matrixWorld, 4));
-  if (!l.length) { g.setDrawRange(0, -1); return; } // nada: Three.js no llega a dibujar
+  if (!l.length) { g.setDrawRange(0, 0); return; } // nada: sin triángulos visibles
+  if (typeof r.renderBufferDirect !== 'function') {
+    const desde = l[0].desde, fin = l[l.length - 1].fin;
+    g.setDrawRange(s.base + desde, fin - desde);
+    return;
+  }
   for (let i = 0; i < l.length; i++) {
     g.setDrawRange(s.base + l[i].desde, l[i].fin - l[i].desde);
     if (i < l.length - 1) r.renderBufferDirect(camSombra, null, g, material, o, null); // la última la dibuja Three.js

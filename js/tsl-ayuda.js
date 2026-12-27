@@ -99,10 +99,15 @@ export function normalSinGiroTSL() {
   return select(frontFacing, normalView, normalView.negate());
 }
 
+// Singleton compartido: cada llamada nueva a referenceAttribute('instanceMatrix', 'mat4')
+// consume 4 locations extra de atributos de vértice (límite WebGPU = 16).
+const _refInstanceMatrix = referenceAttribute('instanceMatrix', 'mat4');
+export function instanciaMatrizRefTSL() { return _refInstanceMatrix; }
+
 // Helper compatible con mallas normales e InstancedMesh para obtener el origen en mundo/objeto de la instancia
 export const origenInstanciaTSL = Fn((_, builder) => {
   if (builder.object && builder.object.isInstancedMesh && builder.object.instanceMatrix) {
-    return referenceAttribute('instanceMatrix', 'mat4').element(3).xyz;
+    return _refInstanceMatrix.element(3).xyz;
   }
   return modelWorldMatrix.element(3).xyz;
 });
@@ -187,16 +192,21 @@ export function atributoOpcional(nombre, tipo, defecto) {
   return attribute(nombre, tipo, defecto);
 }
 
-// uniformArray con alias .value -> .array para compatibilidad con el código existente de Escena3D
+// Aplica instanceMatrix a una posición en espacio local de geometría (antes de instanceMatrix).
+// En Three.js r187 NodeMaterial.setupPosition aplica instancedMesh() antes de material.positionNode.
+export function aplicarInstanciaTSL(posLocal) {
+  return Fn((_, builder) => {
+    if (builder.object && builder.object.isInstancedMesh && builder.object.instanceMatrix) {
+      return _refInstanceMatrix.mul(vec4(posLocal, 1.0)).xyz;
+    }
+    return posLocal;
+  })();
+}
+
+// NO aliasar .value a .array: en Three.js r187 BufferNode reserva el TypedArray de GPU en .value
+// (array.length * 4), así que aliasar .value -> .array multiplicaba el tamaño por 4 en cada compilación.
 export function uniformArrayCompat(arr) {
-  const n = uniformArray(arr);
-  Object.defineProperty(n, 'value', {
-    get() { return n.array; },
-    set(v) { n.array = v; },
-    enumerable: true,
-    configurable: true
-  });
-  return n;
+  return uniformArray(arr);
 }
 
 // Conversión aproximada sRGB -> lineal (igual que aLineal en GLSL_CAPA)

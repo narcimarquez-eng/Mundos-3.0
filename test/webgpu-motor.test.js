@@ -75,8 +75,9 @@ test('tsl-ayuda convierte materiales preservando descriptores userData y crea ge
   assert.strictEqual(T.esMaterialPersonalizadoTSL(conv), true);
 
   const uArr = T.uniformArrayCompat([new THREE.Vector3(1, 2, 3)]);
-  assert.strictEqual(uArr.value, uArr.array);
-  assert.strictEqual(uArr.value.length, 1);
+  assert.strictEqual(uArr.array.length, 1);
+  assert.notStrictEqual(uArr.value, uArr.array);
+  assert.strictEqual(typeof T.aplicarInstanciaTSL, 'function');
 
   const g = T.crearGeometriaSpritesInstanciados(5, [
     ['aPos', new Float32Array(15), 3],

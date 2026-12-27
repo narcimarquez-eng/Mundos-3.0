@@ -6,9 +6,10 @@
 import * as THREE from 'three/webgpu';
 import {
   Fn, If, float, vec2, vec3, uniform, texture,
-  modelWorldMatrix, referenceAttribute,
+  modelWorldMatrix,
   length, max, min, smoothstep
 } from 'three/tsl';
+import { instanciaMatrizRefTSL } from './tsl-ayuda.js';
 
 export const LADO = 64, CELDAS = 128;
 const CEL = LADO / CELDAS, MITAD = CELDAS / 2 - 1;
@@ -46,7 +47,7 @@ export function huellasTSL(posIn, uFlexPl) {
     const pos = posIn.toVar();
     If(uViva.greaterThan(0.5), () => {
       const matH = (builder.object && builder.object.isInstancedMesh && builder.object.instanceMatrix)
-        ? modelWorldMatrix.mul(referenceAttribute('instanceMatrix', 'mat4'))
+        ? modelWorldMatrix.mul(instanciaMatrizRefTSL())
         : modelWorldMatrix;
       const gX = matH.element(0).xyz;
       const gY = matH.element(1).xyz;

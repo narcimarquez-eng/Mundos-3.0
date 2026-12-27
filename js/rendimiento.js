@@ -37,6 +37,11 @@ async function probar(estado, clave) {
   mundo.dibujar = false;
   let perdido = false;
   mundo.renderer.domElement.addEventListener('webglcontextlost', () => { perdido = true; });
+  const prevLost = mundo.renderer.onDeviceLost;
+  mundo.renderer.onDeviceLost = info => {
+    perdido = true;
+    if (typeof prevLost === 'function') prevLost(info);
+  };
   const m = estado.mapa;
   if (m.id) {
     const datos = await A.cargarEscenario(m.id);
@@ -100,19 +105,20 @@ async function probar(estado, clave) {
 // 60 Hz no baja de 16,7 ms, así que solo dice algo si el equipo va justo
 async function desglosar(mundo, colocar, lugar, decir) {
   const e = mundo.escena, r = mundo.renderer, pr = r.getPixelRatio(), dura = Math.min(1500, SEG * 375), sal = [];
-  const pueblos = e.esc.elementos.filter(q => q.tipo === 'pueblo').map(q => e.objetos.get(q.id)).filter(Boolean), bloom = e.post && e.post.bloomPass;
+  const pueblos = e.esc.elementos.filter(q => q.tipo === 'pueblo').map(q => e.objetos.get(q.id)).filter(Boolean);
+  const bloomActivo = !!(e.post && e.post.o && e.post.o.bloom);
   const poner = {
     sombras: v => { r.shadowMap.autoUpdate = v; },
     suelo: v => { e.gTerreno.visible = v; },
     hierba: v => { if (e.pradera && e.pradera.setVisible) e.pradera.setVisible(v); },
     pueblo: v => { for (const g of pueblos) g.visible = v; },
     'árboles': v => { e.vegetacion.grupo.visible = v; },
-    efectos: v => { if (bloom) bloom.enabled = v; },
+    efectos: v => { if (bloomActivo && e.post && e.post.configurar) e.post.configurar({ bloom: v }); },
     'la mitad de píxeles': v => { r.setPixelRatio(v ? pr : pr * Math.SQRT1_2); }
   };
   decir();
   for (const nombre of DESGLOSE) {
-    if (nombre === 'pueblo' && !pueblos.length || nombre === 'efectos' && !(bloom && bloom.enabled)) continue;
+    if (nombre === 'pueblo' && !pueblos.length || nombre === 'efectos' && !bloomActivo) continue;
     if (poner[nombre]) poner[nombre](false);
     const v = [];
     await new Promise(ok => {

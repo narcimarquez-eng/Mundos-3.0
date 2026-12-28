@@ -12,7 +12,7 @@ export const BORDES_MONTE = {
   montanas: { alto: 0.2, min: 45, max: 130, largo: 1.0, picos: 1 }
 };
 const MARGEN = 30;      // m fuera del mapa en los que la cámara aún ve el anillo (una cámara en tercera persona se sale un poco)
-const PROPIOS = new Set(['uMezcla', 'uTam', 'uRes']); // uniformes que no comparte con el terreno
+const PROPIOS = new Set(['uMezcla', 'uIndiceMezcla', 'uTam', 'uRes']); // uniformes que no comparte con el terreno
 
 const lim = (v, a, b) => Math.max(a, Math.min(b, v));
 const suave = u => { u = lim(u, 0, 1); return u * u * (3 - 2 * u); };

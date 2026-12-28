@@ -183,7 +183,7 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
     THREE.TSL = await import('three/tsl');
     globalThis.window = {
       THREE,
-      Escenario: { TIPOS_CAMINO: [['tierra'], ['grava'], ['adoquin'], ['asfalto'], ['arena'], ['losas'], ['empedrado'], ['barro']] }
+      Escenario: require('../js/escenario-core.js')
     };
     globalThis.document = crearMockDomCanvas();
     const S = await cargar('js/suelos.js');
@@ -226,6 +226,7 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
     const c1 = crearCtx(), c2 = crearCtx();
     const matT1 = S.materialTerreno(c1.suelos, c1.mezcla, c1.esc, { calidad: 'media' });
     const matT2 = S.materialTerreno(c2.suelos, c2.mezcla, c2.esc, { calidad: 'media' });
+    const matCuevas = S.materialTerreno(c1.suelos, c1.mezcla, c1.esc, { calidad: 'media', cuevas: true });
     const matM = S.materialTerreno(c1.suelos, c1.mezcla, c1.esc, { calidad: 'media', montes: true });
     const matF = S.materialFormacionAcantilado(matT1, 'granito_anguloso', 3);
     const matC = S.materialCamino(c1.suelos);
@@ -234,6 +235,7 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
     for (const [nombre, mesh] of [
       ['terreno1', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), matT1)],
       ['terreno2', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), matT2)],
+      ['cuevas', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), matCuevas)],
       ['montes', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), matM)],
       ['acantilado', new THREE.Mesh(new THREE.BoxGeometry(), matF)],
       ['camino', new THREE.Mesh(crearGeoCam(), matC)]
@@ -247,24 +249,29 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
 
     const wgsl = shadersW.terreno1;
     assert.ok(wgsl.length < 48000, `terreno1 WGSL demasiado grande: ${wgsl.length} bytes`);
+    assert.ok(shadersW.cuevas.length < 48000, `cuevas WGSL demasiado grande: ${shadersW.cuevas.length} bytes`);
     assert.ok(shadersW.montes.length < 44000, `montes WGSL demasiado grande: ${shadersW.montes.length} bytes`);
     assert.ok(shadersW.acantilado.length < 32000, `acantilado WGSL demasiado grande: ${shadersW.acantilado.length} bytes`);
     for (const fnName of ['hashSuelo', 'ruidoSuelo', 'escalaCapa', 'rupturaCapa', 'top2Paso', 'top2Grupo']) {
       assert.match(wgsl, new RegExp(`fn ${fnName}\\s*\\(`), `Falta función WGSL ${fnName}`);
     }
-    for (const nombre of ['terreno1', 'montes', 'acantilado']) {
+    for (const nombre of ['terreno1', 'cuevas', 'montes', 'acantilado']) {
       const code = shadersW[nombre];
       assert.strictEqual(/var<private>[^;\n]*array</.test(code), false, `${nombre}: no debe tener arrays var<private>`);
       assert.strictEqual(/\b(?:var|let)\s+nodeVar\d+\s*:\s*array</.test(code), false, `${nombre}: no debe tener arrays locales nodeVar`);
     }
+    assert.strictEqual(/\bdiscard\b/.test(shadersW.terreno1), false, 'terreno1 (sin cuevas) no debe emitir discard para mantener Early-Z/FPK/LRZ');
     assert.strictEqual(/\bdiscard\b/.test(shadersW.montes), false, 'montes no debe emitir discard para mantener Early-Z/LRZ');
+    assert.match(shadersW.cuevas, /\bdiscard\b/, 'terreno con cuevas:true debe emitir discard');
     assert.match(wgsl, /for\s*\(\s*var\s+k\s*:\s*i32\s*=\s*0\s*;\s*k\s*<\s*2\s*;/, 'Falta bucle top-2 (k < 2) en WGSL');
-    const forLoops = wgsl.match(/for\s*\([\s\S]*?\n\t\}/g) || [];
-    assert.ok(forLoops.length > 0, 'No se encontraron bucles for en WGSL');
-    assert.strictEqual(forLoops.some(l => /dpd[xy]\(/.test(l)), false, 'No debe haber dpdx/dpdy dentro de ningún bucle for');
+    for (const [nombre, code] of [['terreno1', wgsl], ['cuevas', shadersW.cuevas]]) {
+      const forLoops = code.match(/for\s*\([\s\S]*?\n\t\}/g) || [];
+      assert.ok(forLoops.length > 0, `${nombre}: no se encontraron bucles for en WGSL`);
+      assert.strictEqual(forLoops.some(l => /dpd[xy]\(/.test(l)), false, `${nombre}: no debe haber dpdx/dpdy dentro de ningún bucle for`);
+    }
 
     // Verificar GLSL en un proceso Node aislado (evita colisión de caché de FunctionNode entre WGSL y GLSL)
-    // y compilar los 4 materiales seguidos sobre el mismo renderer para cazar regresiones de _functionNodeCache.
+    // y compilar los materiales seguidos sobre el mismo renderer para cazar regresiones de _functionNodeCache.
     const scriptGLSL = `
       import('three/webgpu').then(async THREE => {
         THREE.TSL = await import('three/tsl');
@@ -277,7 +284,7 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
         const cam = new THREE.PerspectiveCamera();
         const mk = () => {
           const t = () => new THREE.DataArrayTexture(new Uint8Array(4*4*24*4), 4, 4, 24);
-          return { suelos: { capas: t(), normales: t() }, mezcla: new THREE.DataArrayTexture(new Uint8Array(4*4*6*4), 4, 4, 6), esc: { terreno: { tam: 100, res: 4, hierbaAuto: 0 } } };
+          return { suelos: { capas: t(), normales: t() }, mezcla: S.crearMezcla(4), esc: { terreno: { tam: 100, res: 4, hierbaAuto: 0 } } };
         };
         const mkCamGeo = () => {
           const g = new THREE.PlaneGeometry(10, 10); const nv = g.attributes.position.count;
@@ -296,11 +303,13 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
         const c1 = mk(), c2 = mk();
         const mt1 = S.materialTerreno(c1.suelos, c1.mezcla, c1.esc, { calidad: 'media' });
         const mt2 = S.materialTerreno(c2.suelos, c2.mezcla, c2.esc, { calidad: 'media' });
+        const mtC = S.materialTerreno(c1.suelos, c1.mezcla, c1.esc, { calidad: 'media', cuevas: true });
         const mf = S.materialFormacionAcantilado(mt1, 'granito_anguloso', 3);
         const mc = S.materialCamino(c1.suelos);
         for (const [n, mesh] of [
           ['terreno1', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), mt1)],
           ['terreno2', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), mt2)],
+          ['cuevas', new THREE.Mesh(new THREE.PlaneGeometry(10, 10), mtC)],
           ['acantilado', new THREE.Mesh(new THREE.BoxGeometry(), mf)],
           ['camino', new THREE.Mesh(mkCamGeo(), mc)]
         ]) {
@@ -308,7 +317,12 @@ test('materialTerreno (media) compila modular en WGSL (<48 KB, sin dpdx en bucle
           checkU('GLSL ' + n, bG.fragmentShader);
           if (n === 'terreno1') {
             if (!/float ruidoSuelo\\s*\\(/.test(bG.fragmentShader)) throw new Error('Falta ruidoSuelo en GLSL');
+            if (/\\bdiscard\\b/.test(bG.fragmentShader)) throw new Error('terreno1 GLSL no debe emitir discard');
             if (bG.fragmentShader.length >= 48000) throw new Error('GLSL demasiado grande: ' + bG.fragmentShader.length);
+          }
+          if (n === 'cuevas') {
+            if (!/\\bdiscard\\b/.test(bG.fragmentShader)) throw new Error('cuevas GLSL debe emitir discard');
+            if (bG.fragmentShader.length >= 48000) throw new Error('cuevas GLSL demasiado grande: ' + bG.fragmentShader.length);
           }
         }
       }).catch(e => { console.error(e); process.exit(1); });
@@ -516,3 +530,106 @@ test('pool fijo de luces proxy mantiene los mismos light.id al mover la cámara 
     if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
   }
 });
+
+test('actualizarMezcla genera índice espacial 5×5 (capa única en interior, máscara en bordes)', async () => {
+  const prevWin = globalThis.window;
+  try {
+    const E = require('../js/escenario-core.js');
+    globalThis.window = { Escenario: E };
+    const S = await cargar('js/suelos.js');
+    const r = 65;
+    const esc = E.crearVacio({ tam: 64, res: r });
+    assert.strictEqual(esc.terreno.res, r);
+    esc.terreno.agua.activa = false;
+    esc.terreno.alturas.fill(2);
+    esc.terreno.bioma = 'templado';
+    esc.terreno.detalleSuelo = 0;
+    // Mitad izquierda: material 1 (hierba -> capa 0, slice 0, bit 1)
+    // Mitad derecha: material 14 (granito -> capa 16, slice 4, bit 16)
+    for (let j = 0; j < r; j++) {
+      for (let i = 0; i < r; i++) {
+        esc.terreno.materiales[j * r + i] = i < 32 ? 1 : 14;
+      }
+    }
+    const mezcla = S.crearMezcla(r);
+    S.actualizarMezcla(mezcla, esc, { i0: 0, i1: r - 1, j0: 0, j1: r - 1 }, { min: 0, max: 10 });
+    const ind = S.asegurarIndiceMezcla(mezcla);
+    const data = ind.image.data;
+
+    // Zona homogénea de prado (i=10, j=32): una única capa (0 -> G = 1) y solo rebanada 0 (R = 1)
+    const kPrado = (32 * r + 10) * 4;
+    assert.strictEqual(data[kPrado], 1, 'zona homogénea de hierba debe marcar solo rebanada 0');
+    assert.strictEqual(data[kPrado + 1], 1, 'zona homogénea de hierba debe indicar capa única 0+1=1');
+
+    // Zona homogénea de roca granito (i=50, j=32): una única capa (16 -> G = 17) y solo rebanada 4 (R = 16)
+    const kRoca = (32 * r + 50) * 4;
+    assert.strictEqual(data[kRoca], 16, 'zona homogénea de roca granito debe marcar solo rebanada 4');
+    assert.strictEqual(data[kRoca + 1], 17, 'zona homogénea de roca granito debe indicar capa única 16+1=17');
+
+    // Frontera entre hierba y roca (i=32, j=32): modo mezcla (G = 0) y bits de rebanada 0 y 4 activos
+    const kBorde = (32 * r + 32) * 4;
+    assert.strictEqual(data[kBorde + 1], 0, 'en frontera entre materiales G debe ser 0 (modo mezcla)');
+    assert.strictEqual(data[kBorde] & (1 | 16), 1 | 16, 'en frontera R debe activar los bits de las rebanadas 0 y 4');
+  } finally {
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+  }
+});
+
+test('PipelinePostprocesado activa FSR1Node (0.78×) y escala BloomNode (<= 0.5×) con limpieza en dispose()', async () => {
+  const prevLoc = globalThis.location;
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = crearMockDomCanvas();
+    const THREE = await import('three/webgpu');
+    const { PipelinePostprocesado } = await cargar('js/postprocesado.js');
+    const rend = new THREE.WebGPURenderer();
+    rend.backend = { isWebGPUBackend: true };
+    rend.getSize = v => v.set(800, 600);
+    rend.getPixelRatio = () => 1.25;
+
+    const scene = new THREE.Scene();
+    const cam = new THREE.PerspectiveCamera(60, 800 / 600, 0.1, 1000);
+    const post = new PipelinePostprocesado(rend, scene, cam, {
+      activo: true,
+      bloom: true,
+      ssao: false,
+      vignette: true,
+      fsr: true,
+      escalaEscena: 0.78,
+      nitidezFsr: 0.24
+    });
+
+    assert.strictEqual(post.usaComposer(), true, 'debe activar el pipeline con FSR1');
+    assert.ok(post.scenePass, 'debe crear scenePass');
+    assert.strictEqual(post.scenePass.getResolutionScale(), 0.78, 'scenePass debe escalarse a 0.78×');
+    assert.ok(post.bloomPass, 'debe crear bloomPass');
+    assert.ok(post.bloomPass.getResolutionScale() <= 0.5, `bloomPass debe escalarse <= 0.5× (actual: ${post.bloomPass.getResolutionScale()})`);
+    assert.ok(post.ldrRtt, 'debe crear ldrRtt intermedio a resolución escalada');
+    assert.strictEqual(post.ldrRtt.getResolutionScale(), 0.78, 'ldrRtt debe igualar escalaEscena');
+    assert.ok(post.fsrPass, 'debe crear fsrPass (FSR1Node)');
+    assert.strictEqual(post.pipeline.outputNode, post.fsrPass, 'la salida del pipeline debe ser FSR1Node');
+
+    // Con agua realista (WateryJS), _waterRT también debe escalarse a escalaEscena y redimensionarse in-place
+    const rtAgua = post._asegurarWaterRT();
+    const texAgua = rtAgua.texture;
+    assert.strictEqual(rtAgua.width, 780, '_waterRT debe escalarse a floor(1000 * 0.78) = 780');
+    assert.strictEqual(rtAgua.height, 585, '_waterRT debe escalarse a floor(750 * 0.78) = 585');
+    post._reconstruirGrafo(true);
+    assert.ok(post.fsrPass, 'FSR1 debe seguir activo en modo agua realista');
+    post.configurar({ escalaEscena: 0.75 });
+    assert.strictEqual(post._waterRT.width, 750, 'configurar({ escalaEscena: 0.75 }) debe redimensionar _waterRT a 750');
+    assert.strictEqual(post._waterRT.height, 562, 'configurar({ escalaEscena: 0.75 }) debe redimensionar _waterRT a 562');
+    assert.strictEqual(post._waterRT.texture, texAgua, '_waterRT debe redimensionarse in-place conservando su textura');
+
+    post.dispose();
+    assert.strictEqual(post.fsrPass, null, 'dispose debe liberar fsrPass');
+    assert.strictEqual(post.ldrRtt, null, 'dispose debe liberar ldrRtt');
+    assert.strictEqual(post.bloomPass, null, 'dispose debe liberar bloomPass');
+    assert.strictEqual(post.scenePass, null, 'dispose debe liberar scenePass');
+    assert.strictEqual(post.pipeline, null, 'dispose debe liberar pipeline');
+  } finally {
+    if (prevLoc === undefined) delete globalThis.location; else globalThis.location = prevLoc;
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+  }
+});
+

@@ -1,14 +1,15 @@
-// Pipeline de postprocesado WebGPU/TSL (RenderPipeline + SSAONode + BloomNode + Color Grading / Vignette)
+// Pipeline de postprocesado WebGPU/TSL (RenderPipeline + SSAONode + BloomNode + Color Grading / Vignette + FSR1Node)
 // + comparador interactivo en pantalla dividida (Sin Realismo vs Fotorrealista) en tiempo real.
 // Reutilizable por el Editor, el Visor, el Creador de Pueblos y cualquier juego basado en Escena3D.
 import * as THREE from 'three/webgpu';
 import {
   pass, mrt, normalView, packNormalToRGB, unpackRGBToNormal, sample,
-  screenUV, texture, uniform, renderOutput, builtinAOContext,
+  screenUV, texture, uniform, renderOutput, builtinAOContext, rtt,
   Fn, vec2, vec3, vec4, dot, mix, smoothstep, clamp, float, max
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { ssao } from 'three/addons/tsl/display/SSAONode.js';
+import { fsr1 } from 'three/addons/tsl/display/FSR1Node.js';
 import { detectarSoftwareRender } from './motor-webgpu.js';
 
 export { detectarSoftwareRender };
@@ -55,19 +56,30 @@ export class PipelinePostprocesado {
       activo: true,
       bloom: true,
       ssao: false,
-      vignette: true
+      vignette: true,
+      fsr: false,
+      escalaEscena: 1.0,
+      nitidezFsr: 0.24
     }, opts || {});
 
     const qs = (typeof globalThis.location !== 'undefined' && globalThis.location && globalThis.location.search)
       ? new URLSearchParams(globalThis.location.search)
       : null;
     this.softwareGl = (qs && qs.get('post') === '1') ? false : detectarSoftwareRender(this.renderer);
+    const fsrQs = qs ? qs.get('fsr') : null;
+    this._forzarSinFsr = fsrQs === '0';
+    if (fsrQs === '1') {
+      this.o.fsr = true;
+      if (!(Number(this.o.escalaEscena) < 0.99)) this.o.escalaEscena = 0.78;
+    }
     this.pipeline = null;
     this.composer = null; // mantenido en null para compatibilidad
     this.scenePass = null;
     this.prePass = null;
     this.ssaoPass = null;
     this.bloomPass = null;
+    this.ldrRtt = null;
+    this.fsrPass = null;
     this._waterRT = null;
     this._modoAgua = false;
     this._configClave = '';
@@ -88,6 +100,7 @@ export class PipelinePostprocesado {
     this._uContraste = uniform(1.04);
     this._uSaturacion = uniform(1.06);
     this._uCalidez = uniform(0.02);
+    this._uFsrNitidez = uniform(this.o.nitidezFsr != null ? this.o.nitidezFsr : 0.24);
 
     // Compatibilidad si código externo lee gradePass.uniforms
     this.gradePass = {
@@ -119,8 +132,18 @@ export class PipelinePostprocesado {
     }
   }
 
+  _usaFsrEfectivo() {
+    if (!this.o.fsr || this._forzarSinFsr) return false;
+    const esc = Number(this.o.escalaEscena);
+    if (!Number.isFinite(esc) || esc >= 0.99) return false;
+    const pr = this._pr || (this.renderer && typeof this.renderer.getPixelRatio === 'function' ? this.renderer.getPixelRatio() : 1) || 1;
+    return Math.floor(this._ancho * pr * esc) >= 4 && Math.floor(this._alto * pr * esc) >= 4;
+  }
+
   _claveGrafo(conAgua) {
-    return `${conAgua ? 1 : 0}|${this.o.ssao ? 1 : 0}|${this.o.bloom ? 1 : 0}|${this.o.vignette ? 1 : 0}`;
+    const usarFsr = this._usaFsrEfectivo();
+    const escPct = usarFsr ? Math.round(THREE.MathUtils.clamp(this.o.escalaEscena, 0.5, 1.0) * 100) : 100;
+    return `${conAgua ? 1 : 0}|${this.o.ssao ? 1 : 0}|${this.o.bloom ? 1 : 0}|${this.o.vignette ? 1 : 0}|${escPct}`;
   }
 
   _inicializar() {
@@ -147,17 +170,28 @@ export class PipelinePostprocesado {
     const size = new THREE.Vector2();
     this.renderer.getSize(size);
     const pr = this.renderer.getPixelRatio();
-    const rw = Math.max(2, Math.floor(size.x * pr));
-    const rh = Math.max(2, Math.floor(size.y * pr));
-    if (!this._waterRT || this._waterRT.width !== rw || this._waterRT.height !== rh) {
-      if (this._waterRT) this._waterRT.dispose();
+    const usarFsr = this._usaFsrEfectivo();
+    const escala = usarFsr ? THREE.MathUtils.clamp(this.o.escalaEscena, 0.5, 1.0) : 1.0;
+    const dw = Math.max(2, Math.floor(size.x * pr));
+    const dh = Math.max(2, Math.floor(size.y * pr));
+    const rw = Math.max(2, Math.floor(dw * escala));
+    const rh = Math.max(2, Math.floor(dh * escala));
+    if (!this._waterRT) {
       this._waterRT = new THREE.RenderTarget(rw, rh, { type: THREE.HalfFloatType });
       this._waterRT.texture.name = 'Mundos3.WaterSceneHDR';
+    } else if (this._waterRT.width !== rw || this._waterRT.height !== rh) {
+      this._waterRT.setSize(rw, rh);
     }
     return this._waterRT;
   }
 
   _limpiarPases() {
+    if (this.fsrPass && this.fsrPass.dispose) {
+      try { this.fsrPass.dispose(); } catch (e) { /* nada */ }
+    }
+    if (this.ldrRtt && this.ldrRtt.dispose) {
+      try { this.ldrRtt.dispose(); } catch (e) { /* nada */ }
+    }
     if (this.ssaoPass && this.ssaoPass.dispose) {
       try { this.ssaoPass.dispose(); } catch (e) { /* nada */ }
     }
@@ -174,6 +208,8 @@ export class PipelinePostprocesado {
     this.prePass = null;
     this.ssaoPass = null;
     this.bloomPass = null;
+    this.ldrRtt = null;
+    this.fsrPass = null;
   }
 
   _reconstruirGrafo(conAgua) {
@@ -185,14 +221,20 @@ export class PipelinePostprocesado {
 
     this._limpiarPases();
 
+    const usarFsr = this._usaFsrEfectivo();
+    const escala = usarFsr ? THREE.MathUtils.clamp(this.o.escalaEscena, 0.5, 1.0) : 1.0;
+
     let hdrNode;
     if (conAgua) {
       const rt = this._asegurarWaterRT();
       hdrNode = texture(rt.texture, screenUV);
     } else {
       this.scenePass = pass(this.scene, this.camara);
+      if (usarFsr && typeof this.scenePass.setResolutionScale === 'function') {
+        this.scenePass.setResolutionScale(escala);
+      }
       if (this.o.ssao) {
-        const escalaSsao = Math.max(0.35, Math.min(1.0, (this.factorResolucion || 1) * 0.5));
+        const escalaSsao = Math.max(0.35, Math.min(1.0, escala * 0.5));
         this.prePass = pass(this.scene, this.camara);
         this.prePass.transparent = false;
         if (typeof this.prePass.setResolutionScale === 'function') this.prePass.setResolutionScale(escalaSsao);
@@ -215,6 +257,9 @@ export class PipelinePostprocesado {
     if (this.o.bloom) {
       const bloomInput = vec4(clamp(max(hdrNode.rgb, vec3(0.0)), vec3(0.0), vec3(32.0)), float(1.0));
       this.bloomPass = bloom(bloomInput, this._uBloomFuerza, 0.40, this._uBloomUmbral);
+      if (typeof this.bloomPass.setResolutionScale === 'function') {
+        this.bloomPass.setResolutionScale(Math.max(0.35, escala * 0.5));
+      }
       hdrNode = vec4(hdrNode.rgb.add(this.bloomPass.rgb), hdrNode.a);
     }
 
@@ -224,6 +269,18 @@ export class PipelinePostprocesado {
         finalNode, screenUV,
         this._uContraste, this._uSaturacion, this._uCalidez, this._uVignette
       );
+    }
+
+    if (usarFsr) {
+      this.ldrRtt = rtt(finalNode, null, null, {
+        type: THREE.UnsignedByteType,
+        depthBuffer: false,
+        resolutionScale: escala
+      });
+      this.fsrPass = fsr1(this.ldrRtt, this._uFsrNitidez, false);
+      if (this.fsrPass._easuRT && this.fsrPass._easuRT.texture) this.fsrPass._easuRT.texture.type = THREE.UnsignedByteType;
+      if (this.fsrPass._rcasRT && this.fsrPass._rcasRT.texture) this.fsrPass._rcasRT.texture.type = THREE.UnsignedByteType;
+      finalNode = this.fsrPass;
     }
 
     this.pipeline.outputNode = finalNode;
@@ -237,6 +294,12 @@ export class PipelinePostprocesado {
     if (params.bloom !== undefined) this.o.bloom = !!params.bloom;
     if (params.ssao !== undefined) this.o.ssao = !!params.ssao;
     if (params.vignette !== undefined) this.o.vignette = !!params.vignette;
+    if (params.fsr !== undefined) this.o.fsr = !!params.fsr;
+    if (params.escalaEscena != null) this.o.escalaEscena = Number(params.escalaEscena);
+    if (params.nitidezFsr != null) {
+      this.o.nitidezFsr = Number(params.nitidezFsr);
+      this._uFsrNitidez.value = this.o.nitidezFsr;
+    }
 
     if (params.bloomFuerza != null) this._uBloomFuerza.value = params.bloomFuerza;
     if (params.bloomUmbral != null) this._uBloomUmbral.value = params.bloomUmbral;
@@ -244,8 +307,11 @@ export class PipelinePostprocesado {
     if (params.vignetteFuerza != null) this._uVignette.value = params.vignetteFuerza;
     this.gradePass.enabled = this.o.activo && this.o.vignette;
 
-    if (this.pipeline && this._claveGrafo(this._modoAgua) !== this._configClave) {
-      this._reconstruirGrafo(this._modoAgua);
+    if (this.pipeline) {
+      if (this._modoAgua) this._asegurarWaterRT();
+      if (this._claveGrafo(this._modoAgua) !== this._configClave) {
+        this._reconstruirGrafo(this._modoAgua);
+      }
     }
   }
 
@@ -281,8 +347,12 @@ export class PipelinePostprocesado {
       this._pr = pr;
       if (this._modoAgua) this._asegurarWaterRT();
     }
+    if (this._claveGrafo(this._modoAgua) !== this._configClave) {
+      this._reconstruirGrafo(this._modoAgua);
+    }
     if (this.ssaoPass) {
-      const escala = Math.max(0.35, Math.min(1.0, (this.factorResolucion || 1) * 0.5));
+      const escalaBase = this._usaFsrEfectivo() ? THREE.MathUtils.clamp(this.o.escalaEscena, 0.5, 1.0) : 1.0;
+      const escala = Math.max(0.35, Math.min(1.0, escalaBase * 0.5));
       this.ssaoPass.resolutionScale = escala;
       if (this.prePass && typeof this.prePass.setResolutionScale === 'function' && (!this.prePass.getResolutionScale || Math.abs(this.prePass.getResolutionScale() - escala) > 0.01)) {
         this.prePass.setResolutionScale(escala);
@@ -291,7 +361,7 @@ export class PipelinePostprocesado {
   }
 
   usaComposer() {
-    return !!(this.pipeline && !this._falloComposer && !this.softwareGl && this.o.activo && (this.o.bloom || this.o.ssao || this.o.vignette));
+    return !!(this.pipeline && !this._falloComposer && !this.softwareGl && this.o.activo && (this.o.bloom || this.o.ssao || this.o.vignette || this._usaFsrEfectivo()));
   }
 
   render(camara) {

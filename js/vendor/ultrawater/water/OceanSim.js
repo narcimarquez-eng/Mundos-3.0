@@ -42,10 +42,10 @@ const pcg2d = Fn(([vIn]) => {
   v.assign(v.mul(uint(1664525)).add(uint(1013904223)));
   v.x.addAssign(v.y.mul(uint(1664525)));
   v.y.addAssign(v.x.mul(uint(1664525)));
-  v.assign(bitXor(v, shiftRight(v, uint(16))));
+  v.assign(bitXor(v, shiftRight(v, uvec2(uint(16), uint(16)))));
   v.x.addAssign(v.y.mul(uint(1664525)));
   v.y.addAssign(v.x.mul(uint(1664525)));
-  v.assign(bitXor(v, shiftRight(v, uint(16))));
+  v.assign(bitXor(v, shiftRight(v, uvec2(uint(16), uint(16)))));
   return v;
 });
 

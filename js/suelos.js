@@ -324,6 +324,33 @@ const GLSL_CAPA = /* glsl */`
   }`;
 
 // --- Terreno: mapa de mezcla (6 capas RGBA = 24 pesos por punto de la rejilla) ---
+// Índice espacial 5×5 por celda: R = máscara de 6 bits de rebanadas activas (0..63), G = capa única + 1 (1..24) o 0 si mezcla.
+// Inicializado conservadoramente (63, 0) para mantener retrocompatibilidad si un caller no pasa por actualizarMezcla().
+export function asegurarIndiceMezcla(mezcla) {
+  const r = mezcla && mezcla.image ? mezcla.image.width : 1;
+  if (mezcla && mezcla.userData && mezcla.userData.indice && mezcla.userData.indice.image && mezcla.userData.indice.image.width === r) {
+    return mezcla.userData.indice;
+  }
+  const datos = new Uint8Array(r * r * 4);
+  for (let o = 0; o < datos.length; o += 4) {
+    datos[o] = 63;
+    datos[o + 1] = 0;
+    datos[o + 2] = 0;
+    datos[o + 3] = 255;
+  }
+  const tex = new THREE.DataTexture(datos, r, r, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.minFilter = tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  if (mezcla) {
+    mezcla.userData = mezcla.userData || {};
+    mezcla.userData.indice = tex;
+  }
+  return tex;
+}
+
 export function crearMezcla(res) {
   const datos = new Uint8Array(res * res * 4 * CAPAS_MEZCLA);
   const t = new THREE.DataArrayTexture(datos, res, res, CAPAS_MEZCLA);
@@ -332,6 +359,7 @@ export function crearMezcla(res) {
   t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
   t.needsUpdate = true;
   t.userData.capas = new Set(); // capas con algún peso: las que hay que tener descargadas
+  asegurarIndiceMezcla(t);
   return t;
 }
 // Escribe en la mezcla el material de cada punto de la región (uno de los 24 canales a 255)
@@ -534,6 +562,52 @@ export function actualizarMezcla(mezcla, esc, reg, rango) {
       }
     }
   }
+  const ind = asegurarIndiceMezcla(mezcla);
+  const mascaraCelda = (mezcla.userData.mascaraCelda && mezcla.userData.mascaraCelda.length === r * r)
+    ? mezcla.userData.mascaraCelda
+    : (mezcla.userData.mascaraCelda = new Uint32Array(r * r).fill(0x00ffffff));
+  for (let j = reg.j0; j <= reg.j1; j++) {
+    for (let i = reg.i0; i <= reg.i1; i++) {
+      const k = j * r + i;
+      let m24 = 0;
+      for (let c = 0; c < CAPAS_MEZCLA; c++) {
+        const o = c * capa + k * 4;
+        const base = c << 2;
+        if (d[o] > 2) m24 |= 1 << base;
+        if (d[o + 1] > 2) m24 |= 1 << (base + 1);
+        if (d[o + 2] > 2) m24 |= 1 << (base + 2);
+        if (d[o + 3] > 2) m24 |= 1 << (base + 3);
+      }
+      mascaraCelda[k] = m24;
+    }
+  }
+  const indData = ind.image.data;
+  const nj0 = Math.max(0, reg.j0 - 2), nj1 = Math.min(r - 1, reg.j1 + 2);
+  const ni0 = Math.max(0, reg.i0 - 2), ni1 = Math.min(r - 1, reg.i1 + 2);
+  for (let j = nj0; j <= nj1; j++) {
+    const bj0 = Math.max(0, j - 2), bj1 = Math.min(r - 1, j + 2);
+    for (let i = ni0; i <= ni1; i++) {
+      const bi0 = Math.max(0, i - 2), bi1 = Math.min(r - 1, i + 2);
+      let or24 = 0;
+      for (let jj = bj0; jj <= bj1; jj++) {
+        const row = jj * r;
+        for (let ii = bi0; ii <= bi1; ii++) or24 |= mascaraCelda[row + ii];
+      }
+      const s6 = ((or24 & 0xf) ? 1 : 0)
+        | ((or24 & 0xf0) ? 2 : 0)
+        | ((or24 & 0xf00) ? 4 : 0)
+        | ((or24 & 0xf000) ? 8 : 0)
+        | ((or24 & 0xf0000) ? 16 : 0)
+        | ((or24 & 0xf00000) ? 32 : 0);
+      const unico = (or24 !== 0 && (or24 & (or24 - 1)) === 0) ? (32 - Math.clz32(or24)) : 0;
+      const o4 = (j * r + i) * 4;
+      indData[o4] = s6;
+      indData[o4 + 1] = unico;
+      indData[o4 + 2] = 0;
+      indData[o4 + 3] = 255;
+    }
+  }
+  ind.needsUpdate = true;
   mezcla.needsUpdate = true;
 }
 
@@ -626,6 +700,19 @@ const top2Grupo = Fn(([topIn, baseIdx, v]) => {
   name: 'top2Grupo',
   type: 'vec4',
   inputs: [{ name: 'topIn', type: 'vec4' }, { name: 'baseIdx', type: 'float' }, { name: 'v', type: 'vec4' }]
+});
+
+const pesoGrupo4 = Fn(([cU, base]) => {
+  return vec4(
+    abs(cU.sub(base)).lessThan(0.5).select(float(1.0), float(0.0)),
+    abs(cU.sub(base.add(1.0))).lessThan(0.5).select(float(1.0), float(0.0)),
+    abs(cU.sub(base.add(2.0))).lessThan(0.5).select(float(1.0), float(0.0)),
+    abs(cU.sub(base.add(3.0))).lessThan(0.5).select(float(1.0), float(0.0))
+  );
+}).setLayout({
+  name: 'pesoGrupo4',
+  type: 'vec4',
+  inputs: [{ name: 'cU', type: 'float' }, { name: 'base', type: 'float' }]
 });
 
 function crearHelpersSuelo(uCapasNode, uCapasNormNode, _uRuidoNode) {
@@ -728,7 +815,7 @@ function comoUniformNode(v, defecto) {
 export function materialTerreno(suelos, mezcla, esc, opts) {
   if (!sinHuella) { sinHuella = new THREE.DataTexture(new Uint8Array(1), 1, 1, THREE.RedFormat); sinHuella.minFilter = sinHuella.magFilter = THREE.LinearFilter; sinHuella.generateMipmaps = false; sinHuella.needsUpdate = true; }
   const comp = (opts && opts.compartidos) || null;
-  const propios = (opts && opts.propios) || new Set(['uMezcla', 'uTam', 'uRes']);
+  const propios = (opts && opts.propios) || new Set(['uMezcla', 'uIndiceMezcla', 'uTam', 'uRes']);
   const usar = (k, crear) => (comp && !propios.has(k) && comp[k] ? comp[k] : crear());
 
   const arb = (opts && opts.sombraArboles) || { uArbHuella: { value: null }, uArb: { value: new THREE.Vector3() } };
@@ -753,9 +840,10 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
     uRuido: usar('uRuido', () => texture(texturaRuido())),
     uCapas: usar('uCapas', () => texture(suelos.capas)),
     uCapasNorm: usar('uCapasNorm', () => texture(suelos.normales)),
-    uMezcla: texture(mezcla),
-    uTam: uniform(esc.terreno.tam),
-    uRes: uniform(esc.terreno.res),
+    uMezcla: usar('uMezcla', () => texture(mezcla)),
+    uIndiceMezcla: usar('uIndiceMezcla', () => texture(asegurarIndiceMezcla(mezcla))),
+    uTam: usar('uTam', () => uniform(esc.terreno.tam)),
+    uRes: usar('uRes', () => uniform(esc.terreno.res)),
     uEscala: usar('uEscala', () => uniform(ESCALA_TERRENO)),
     uTiempo: usar('uTiempo', () => uniform(0)),
     uSombraNubes: usar('uSombraNubes', () => uniform(0)),
@@ -798,9 +886,10 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
   const vNormMundo = varying(normalWorldGeometry, 'vNormTerreno');
 
   const esMontes = !!(opts && opts.montes);
+  const conCuevas = !!(opts && opts.cuevas) && !esMontes;
   const resT = Fn(() => {
-    // Recorte de bocas y cámaras de cuevas en la ladera (las montañas de borde nunca tienen cuevas: sin discard para mantener Early-Z/LRZ)
-    if (!esMontes) {
+    // Recorte de bocas y cámaras de cuevas aislado a opts.cuevas: el terreno principal y montes emiten 0 discard (Early-Z/FPK/LRZ activos)
+    if (conCuevas) {
       If(u.uNumCuevas.greaterThan(0.5), () => {
         Loop({ start: 0, end: 8, type: 'int', condition: '<' }, ({ i }) => {
           If(float(i).greaterThanEqual(u.uNumCuevas), () => { Break(); });
@@ -847,7 +936,9 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
       });
     }
 
-    // Proyección triplanar completa con normal geométrica real en saltos bruscos
+    const distCam = max(0.01, length(cameraPosition.sub(vPosMundo))).toConst();
+
+    // Proyección triplanar continua y podada (1–2 ejes efectivos) + todas las derivadas en flujo uniforme
     const nW = normalize(vNormMundo);
     const nGeoRaw = cross(dFdx(vPosMundo), dFdy(vPosMundo));
     const nGeoLen = length(nGeoRaw);
@@ -855,51 +946,14 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
     const divNorm = clamp(float(1.0).sub(abs(dot(nW, nGeo))), 0.0, 1.0);
     const usarGeo = max(smoothstep(0.06, 0.22, divNorm), float(1.0).sub(smoothstep(0.24, 0.50, abs(nGeo.y))));
     const nTri = normalize(mix(nW, nGeo, usarGeo));
-    const triRaw = pow(abs(nTri), vec3(6.0));
-    const tri = triRaw.div(max(1e-4, triRaw.x.add(triRaw.y).add(triRaw.z))).toVar();
-    const snapTri = baja ? 0.72 : 0.88;
-    If(tri.y.greaterThan(snapTri), () => { tri.assign(vec3(0.0, 1.0, 0.0)); })
-      .ElseIf(tri.x.greaterThan(snapTri), () => { tri.assign(vec3(1.0, 0.0, 0.0)); })
-      .ElseIf(tri.z.greaterThan(snapTri), () => { tri.assign(vec3(0.0, 0.0, 1.0)); });
-    const pared = smoothstep(0.35, 0.68, float(1.0).sub(abs(nTri.y)));
+    const tri0 = pow(abs(nTri), vec3(6.0));
+    const maxTri = max(tri0.x, max(tri0.y, tri0.z));
+    const triCut = max(vec3(0.0), tri0.sub(maxTri.mul(baja ? 0.24 : 0.18)));
+    const tri = triCut.div(max(1e-4, triCut.x.add(triCut.y).add(triCut.z))).toConst();
+    const pared = smoothstep(0.35, 0.68, float(1.0).sub(abs(nTri.y))).toVar();
 
     const q = vPosMundo.xz;
-    const qTri = vPosMundo.xz.mul(tri.y).add(vPosMundo.zy.mul(tri.x)).add(vPosMundo.xy.mul(tri.z));
-    const ruidoUv = vec2(hS.ruidoSuelo(q.mul(0.21)), hS.ruidoSuelo(q.mul(0.21).add(17.3))).sub(0.5)
-      .mul(u.uRuptura).mul(float(1.0).sub(pared.mul(0.85)));
-    const su = q.add(u.uTam.mul(0.5)).div(u.uTam)
-      .mul(u.uRes.sub(1.0).div(u.uRes))
-      .add(float(0.5).div(u.uRes))
-      .add(ruidoUv.mul(1.4).div(u.uRes));
-
-    // Pesos en 6 registros vec4 (sin array<f32, 24> para evitar spilling en Adreno/móviles)
-    const w0 = u.uMezcla.sample(su).depth(int(0)).toVar();
-    const w1 = u.uMezcla.sample(su).depth(int(1)).toVar();
-    const w2 = u.uMezcla.sample(su).depth(int(2)).toVar();
-    const w3 = u.uMezcla.sample(su).depth(int(3)).toVar();
-    const w4 = u.uMezcla.sample(su).depth(int(4)).toVar();
-    const w5 = u.uMezcla.sample(su).depth(int(5)).toVar();
-
-    // Ruptura orgánica entre césped [0,1,9] y tierra/grava/roca/arena [2,3,4,8,16,17,18,19,20,21,23]
-    const wTG = w0.z.add(w0.w).add(w1.x).add(w2.x)
-      .add(w4.x).add(w4.y).add(w4.z).add(w4.w)
-      .add(w5.x).add(w5.y).add(w5.w);
-    const wPast = w0.x.add(w0.y).add(w2.y);
-    If(wTG.greaterThan(0.01).and(wPast.greaterThan(0.01)).and(u.uRuptura.greaterThan(0.5)), () => {
-      const nTrans = hS.ruidoSuelo(qTri.mul(0.85).add(vec2(3.7, -5.2))).mul(0.65)
-        .add(hS.ruidoSuelo(qTri.mul(2.35).sub(vec2(8.1, 4.3))).mul(0.35));
-      const sesgo = nTrans.sub(0.5).mul(0.56);
-      const fT = clamp(wTG.add(sesgo.mul(min(wTG, wPast)).mul(3.4)), 0.0, wTG.add(wPast));
-      const fP = max(0.0, wTG.add(wPast).sub(fT));
-      const escT = wTG.greaterThan(1e-4).select(fT.div(max(wTG, 1e-4)), float(1.0));
-      const escP = wPast.greaterThan(1e-4).select(fP.div(max(wPast, 1e-4)), float(1.0));
-      w0.assign(vec4(w0.x.mul(escP), w0.y.mul(escP), w0.z.mul(escT), w0.w.mul(escT)));
-      w1.assign(vec4(w1.x.mul(escT), w1.y, w1.z, w1.w));
-      w2.assign(vec4(w2.x.mul(escT), w2.y.mul(escP), w2.z, w2.w));
-      w4.mulAssign(escT);
-      w5.assign(vec4(w5.x.mul(escT), w5.y.mul(escT), w5.z, w5.w.mul(escT)));
-    });
-
+    const qTri = vPosMundo.xz.mul(tri.y).add(vPosMundo.zy.mul(tri.x)).add(vPosMundo.xy.mul(tri.z)).toVar();
     const uvY = q.div(u.uEscala).toConst();
     const escPared = u.uEscala.mul(1.15).toConst();
     const uvX = vPosMundo.zy.div(escPared).toConst();
@@ -907,25 +961,87 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
     const dxY = dFdx(uvY).toConst(), dyY = dFdy(uvY).toConst();
     const dxX = dFdx(uvX).toConst(), dyX = dFdy(uvX).toConst();
     const dxZ = dFdx(uvZ).toConst(), dyZ = dFdy(uvZ).toConst();
+    const pP = vPosMundo.xz;
+    const dxP = dFdx(pP).toConst(), dyP = dFdy(pP).toConst();
 
-    const TRI_MIN = baja ? 0.08 : 0.06;
+    const suBase = q.add(u.uTam.mul(0.5)).div(u.uTam)
+      .mul(u.uRes.sub(1.0).div(u.uRes))
+      .add(float(0.5).div(u.uRes)).toVar();
+    const indTex = u.uIndiceMezcla.sample(suBase).level(0.0).toVar();
+    const indUnico = floor(indTex.g.mul(255.0).add(0.5)).toConst();
+
+    // Pesos en 6 registros vec4 (vía rápida 0 lecturas de uMezcla en celdas homogéneas 5×5; lectura enmascarada en bordes)
+    const w0 = vec4(0.0).toVar();
+    const w1 = vec4(0.0).toVar();
+    const w2 = vec4(0.0).toVar();
+    const w3 = vec4(0.0).toVar();
+    const w4 = vec4(0.0).toVar();
+    const w5 = vec4(0.0).toVar();
+    const top = vec4(0.0).toVar();
+
+    If(indUnico.greaterThan(0.5), () => {
+      const cU = indUnico.sub(1.0).toConst();
+      top.assign(vec4(cU, 1.0, 0.0, 0.0));
+      w0.assign(pesoGrupo4(cU, float(0.0)));
+      w1.assign(pesoGrupo4(cU, float(4.0)));
+      w2.assign(pesoGrupo4(cU, float(8.0)));
+      w4.assign(pesoGrupo4(cU, float(16.0)));
+      w5.assign(pesoGrupo4(cU, float(20.0)));
+    }).Else(() => {
+      const ruidoUv = vec2(hS.ruidoSuelo(q.mul(0.21)), hS.ruidoSuelo(q.mul(0.21).add(17.3))).sub(0.5)
+        .mul(u.uRuptura).mul(float(1.0).sub(pared.mul(0.85)));
+      const su = suBase.add(ruidoUv.mul(1.4).div(u.uRes)).toVar();
+      const bits = int(floor(indTex.r.mul(255.0).add(0.5))).toVar();
+      const wsVec = [w0, w1, w2, w3, w4, w5];
+      for (let g = 0; g < 6; g++) {
+        If(bits.bitAnd(int(1 << g)).notEqual(int(0)), () => {
+          wsVec[g].assign(u.uMezcla.sample(su).depth(int(g)).level(0.0));
+        });
+      }
+
+      // Ruptura orgánica entre césped [0,1,9] y tierra/grava/roca/arena [2,3,4,8,16,17,18,19,20,21,23]
+      const wTG = w0.z.add(w0.w).add(w1.x).add(w2.x)
+        .add(w4.x).add(w4.y).add(w4.z).add(w4.w)
+        .add(w5.x).add(w5.y).add(w5.w);
+      const wPast = w0.x.add(w0.y).add(w2.y);
+      If(wTG.greaterThan(0.01).and(wPast.greaterThan(0.01)).and(u.uRuptura.greaterThan(0.5)), () => {
+        const nTrans = hS.ruidoSuelo(qTri.mul(0.85).add(vec2(3.7, -5.2))).mul(0.65)
+          .add(hS.ruidoSuelo(qTri.mul(2.35).sub(vec2(8.1, 4.3))).mul(0.35));
+        const sesgo = nTrans.sub(0.5).mul(0.56);
+        const fT = clamp(wTG.add(sesgo.mul(min(wTG, wPast)).mul(3.4)), 0.0, wTG.add(wPast));
+        const fP = max(0.0, wTG.add(wPast).sub(fT));
+        const escT = wTG.greaterThan(1e-4).select(fT.div(max(wTG, 1e-4)), float(1.0));
+        const escP = wPast.greaterThan(1e-4).select(fP.div(max(wPast, 1e-4)), float(1.0));
+        w0.assign(vec4(w0.x.mul(escP), w0.y.mul(escP), w0.z.mul(escT), w0.w.mul(escT)));
+        w1.assign(vec4(w1.x.mul(escT), w1.y, w1.z, w1.w));
+        w2.assign(vec4(w2.x.mul(escT), w2.y.mul(escP), w2.z, w2.w));
+        w4.mulAssign(escT);
+        w5.assign(vec4(w5.x.mul(escT), w5.y.mul(escT), w5.z, w5.w.mul(escT)));
+      });
+
+      // Selección de las 2 capas dominantes en registros escalares puros (con poda por vec4)
+      for (let g = 0; g < 6; g++) {
+        const v = wsVec[g];
+        const m4 = max(max(v.x, v.y), max(v.z, v.w));
+        If(m4.greaterThan(top.w), () => {
+          top.assign(top2Grupo(top, float(g * 4), v));
+        });
+      }
+    });
+
     const W_MIN = baja ? 0.04 : 0.025;
-    const conRelieve = (baja ? float(0.0) : u.uPbrActivo.greaterThan(0.5).select(float(1.0), float(0.0))).toConst();
+    const conRelieveBase = (baja || esMontes)
+      ? float(0.0)
+      : u.uPbrActivo.greaterThan(0.5).and(distCam.lessThan(44.0)).select(float(1.0), float(0.0)).toConst();
+    const conRupturaDist = esMontes
+      ? float(0.0)
+      : u.uRuptura.greaterThan(0.5).and(distCam.lessThan(68.0)).select(float(1.0), float(0.0)).toConst();
     const profundidad = mix(0.65, 0.16, u.uPbrActivo).toConst();
 
-    // Selección de las 2 capas dominantes en registros escalares puros (con poda por vec4)
-    const top = vec4(0.0).toVar();
-    const wsVec = [w0, w1, w2, w3, w4, w5];
-    for (let g = 0; g < 6; g++) {
-      const v = wsVec[g];
-      const m4 = max(max(v.x, v.y), max(v.z, v.w));
-      If(m4.greaterThan(top.w), () => {
-        top.assign(top2Grupo(top, float(g * 4), v));
-      });
-    }
     const topI0 = top.x, topW0 = top.y, topI1 = top.z, topW1 = top.w;
 
-    const wMin1 = max(W_MIN, topW0.sub(profundidad).sub(u.uPbrActivo.greaterThan(0.5).select(float(0.42), float(0.0)))).toConst();
+    const wMinDist = esMontes ? float(0.18) : mix(float(W_MIN), float(0.18), smoothstep(65.0, 120.0, distCam));
+    const wMin1 = max(wMinDist, topW0.sub(profundidad).sub(u.uPbrActivo.greaterThan(0.5).select(float(0.42), float(0.0)))).toConst();
     const c0Col = vec3(0.0).toVar(), c0Score = float(-1.0).toVar(), n0Pert = vec3(0.0).toVar(), r0 = float(0.94).toVar(), ao0 = float(1.0).toVar(), hay0 = float(0.0).toVar();
     const c1Col = vec3(0.0).toVar(), c1Score = float(-1.0).toVar(), n1Pert = vec3(0.0).toVar(), r1 = float(0.94).toVar(), ao1 = float(1.0).toVar(), hay1 = float(0.0).toVar();
 
@@ -933,29 +1049,31 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
       const es0 = k.equal(0);
       const capaF = es0.select(topI0, topI1);
       const w = es0.select(topW0, topW1);
-      If(w.lessThanEqual(es0.select(W_MIN, wMin1)), () => { Break(); });
+      If(w.lessThanEqual(es0.select(float(W_MIN), wMin1)), () => { Break(); });
       const ch = vec4(0.0).toVar();
       const np = vec4(0.0).toVar();
       const nPertL = vec3(0.0).toVar();
 
       Loop({ start: 0, end: 3, type: 'int', condition: '<', name: 'eje' }, ({ eje }) => {
         const wE = eje.equal(0).select(tri.y, eje.equal(1).select(tri.x, tri.z));
-        If(wE.lessThanEqual(TRI_MIN), () => { Continue(); });
+        If(wE.lessThanEqual(0.001), () => { Continue(); });
         const uvE = eje.equal(0).select(uvY, eje.equal(1).select(uvX, uvZ));
         const dxE = eje.equal(0).select(dxY, eje.equal(1).select(dxX, dxZ));
         const dyE = eje.equal(0).select(dyY, eje.equal(1).select(dyX, dyZ));
-        const rupturaE = es0.and(wE.greaterThan(0.38)).select(u.uRuptura, float(0.0));
-        const res = hS.muestraCompleta(capaF, uvE, dxE, dyE, rupturaE, conRelieve);
+        const esEjeDom = wE.greaterThanEqual(0.45);
+        const rupturaE = es0.and(esEjeDom).select(conRupturaDist, float(0.0));
+        const conRelieveE = esEjeDom.select(conRelieveBase, float(0.0));
+        const res = hS.muestraCompleta(capaF, uvE, dxE, dyE, rupturaE, conRelieveE);
         const chE = res.get('ch'), npE = res.get('np');
         ch.addAssign(chE.mul(wE));
         np.addAssign(npE.mul(wE));
-        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(wE), vec2(0.0));
+        const g = conRelieveE.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(wE), vec2(0.0));
         nPertL.addAssign(eje.equal(0).select(vec3(g.x, 0.0, g.y), eje.equal(1).select(vec3(0.0, g.y, g.x), vec3(g.x, g.y, 0.0))));
       });
-      if (!baja) {
-        If(conRelieve.lessThan(0.5), () => { np.assign(vec4(0.5, 0.5, 0.94, 1.0)); });
+      if (!baja && !esMontes) {
+        If(conRelieveBase.lessThan(0.5), () => { np.assign(vec4(0.5, 0.5, 0.94, 1.0)); });
       } else {
-        np.assign(vec4(0.5, 0.5, 0.90, 1.0));
+        np.assign(vec4(0.5, 0.5, baja ? 0.90 : 0.94, 1.0));
       }
 
       const score = w.add(u.uPbrActivo.greaterThan(0.5).select(ch.a.mul(0.42), float(0.0)));
@@ -1069,10 +1187,8 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
     });
 
     // Praderas lejanas y matas dibujadas en el suelo
-    const pP = vPosMundo.xz;
-    const dxP = dFdx(pP).toConst(), dyP = dFdy(pP).toConst();
     const huellaP = max(length(dxP), length(dyP));
-    const distP = max(0.01, length(cameraPosition.sub(vPosMundo)));
+    const distP = distCam;
     const wPrado = clamp(w0.x.add(w0.y).add(w2.y), 0.0, 1.0);
     col.mulAssign(mix(vec3(1.0), vec3(1.42, 1.30, 1.06), w0.x.mul(float(1.0).sub(smoothstep(20.0, 90.0, distP)))));
     If(wPrado.greaterThan(0.02), () => {
@@ -1102,9 +1218,11 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
           const finoP = float(1.0).sub(smoothstep(0.35, 1.1, sqrt(length(dxP).mul(length(dyP)))));
           const luzMata = float(0.0).toVar();
           const hayMata = float(0.0).toVar();
-          for (let k = 0; k < 2; k++) {
-            const tamC = k === 0 ? 2.1 : 3.4;
-            const cP = pP.div(tamC).add(vec2(k * 17.3, k * 9.1));
+          Loop({ start: 0, end: 2, type: 'int', condition: '<', name: 'km' }, ({ km }) => {
+            const esKm0 = km.equal(0);
+            const kmF = float(km);
+            const tamC = esKm0.select(float(2.1), float(3.4));
+            const cP = pP.div(tamC).add(vec2(17.3, 9.1).mul(kmF));
             const iP = floor(cP);
             const aP = fract(sin(vec3(
               dot(iP, vec2(127.1, 311.7)),
@@ -1112,7 +1230,7 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
               dot(iP, vec2(419.2, 371.9))
             )).mul(43758.5453));
             const dP = fract(cP).sub(0.22).sub(aP.xy.mul(0.56)).mul(tamC);
-            const altoM = float(0.34).add(aP.z.mul(0.42)).mul(k === 0 ? 1.0 : 1.5);
+            const altoM = float(0.34).add(aP.z.mul(0.42)).mul(esKm0.select(float(1.0), float(1.5)));
             const uM = dot(dP, fondoP).mul(rasP).div(altoM);
             const anchoM = altoM.mul(0.75).mul(float(1.0).sub(uM.mul(0.45)));
             const mK = smoothstep(-0.12, 0.04, uM)
@@ -1121,7 +1239,7 @@ export function materialTerreno(suelos, mezcla, esc, opts) {
               .mul(aP.x.mul(0.6).add(aP.z.mul(0.4)).lessThanEqual(float(0.22).add(nB.mul(0.62))).select(float(1.0), float(0.0)));
             luzMata.assign(mix(luzMata, uM, mK));
             hayMata.assign(max(hayMata, mK));
-          }
+          });
           tonoP.mulAssign(mix(
             vec3(1.0),
             mix(vec3(0.58, 0.60, 0.60), vec3(2.15, 2.25, 1.55), smoothstep(0.05, 0.7, luzMata)),
@@ -1283,31 +1401,18 @@ export function materialFormacionAcantilado(terrenoMat, estilo, capaDefecto) {
   const vNormMundo = varying(normalWorldGeometry, 'vNormForm');
 
   const resF = Fn(() => {
+    const distCamF = max(0.01, length(cameraPosition.sub(vPosMundo))).toConst();
     const q = vPosMundo.xz;
-    const ruidoUv = vec2(hS.ruidoSuelo(q.mul(0.21)), hS.ruidoSuelo(q.mul(0.21).add(17.3))).sub(0.5).mul(srcU.uRuptura);
-    const su = q.add(srcU.uTam.mul(0.5)).div(srcU.uTam)
-      .mul(srcU.uRes.sub(1.0).div(srcU.uRes))
-      .add(float(0.5).div(srcU.uRes))
-      .add(ruidoUv.mul(1.4).div(srcU.uRes));
-
-    const w0 = srcU.uMezcla.sample(su).depth(int(0));
-    const w4 = srcU.uMezcla.sample(su).depth(int(4));
-    const w5 = srcU.uMezcla.sample(su).depth(int(5));
-
-    const sumR = w0.a.add(w4.r).add(w4.g).add(w4.b).add(w4.a).add(w5.r).add(w5.g).add(w5.b);
-    const wDef = max(0.0, float(0.35).sub(sumR));
-    const totR = max(0.0001, sumR.add(wDef)).toConst();
 
     const nW = normalize(vNormMundo);
     const nGeoRaw = cross(dFdx(vPosMundo), dFdy(vPosMundo));
     const nGeoLen = length(nGeoRaw);
     const nGeo = nGeoLen.greaterThan(1e-6).select(nGeoRaw.div(max(nGeoLen, 1e-6)), nW).toVar();
     nGeo.mulAssign(sign(dot(nGeo, nW).add(1e-5)));
-    const triRaw = pow(abs(normalize(mix(nW, nGeo, smoothstep(0.05, 0.25, float(1.0).sub(dot(nW, nGeo)))))), vec3(4.0));
-    const tri = triRaw.div(max(1e-4, triRaw.x.add(triRaw.y).add(triRaw.z))).toVar();
-    If(tri.y.greaterThan(0.88), () => { tri.assign(vec3(0.0, 1.0, 0.0)); })
-      .ElseIf(tri.x.greaterThan(0.88), () => { tri.assign(vec3(1.0, 0.0, 0.0)); })
-      .ElseIf(tri.z.greaterThan(0.88), () => { tri.assign(vec3(0.0, 0.0, 1.0)); });
+    const tri0 = pow(abs(normalize(mix(nW, nGeo, smoothstep(0.05, 0.25, float(1.0).sub(dot(nW, nGeo)))))), vec3(5.0));
+    const maxTri = max(tri0.x, max(tri0.y, tri0.z));
+    const triCut = max(vec3(0.0), tri0.sub(maxTri.mul(0.18)));
+    const tri = triCut.div(max(1e-4, triCut.x.add(triCut.y).add(triCut.z))).toConst();
 
     const escPared = srcU.uEscala.mul(1.38).toConst();
     const uvY = q.div(escPared).toConst();
@@ -1316,7 +1421,34 @@ export function materialFormacionAcantilado(terrenoMat, estilo, capaDefecto) {
     const dxY = dFdx(uvY).toConst(), dyY = dFdy(uvY).toConst();
     const dxX = dFdx(uvX).toConst(), dyX = dFdy(uvX).toConst();
     const dxZ = dFdx(uvZ).toConst(), dyZ = dFdy(uvZ).toConst();
-    const conRelieve = srcU.uPbrActivo.greaterThan(0.5).select(float(1.0), float(0.0)).toConst();
+
+    const suBase = q.add(srcU.uTam.mul(0.5)).div(srcU.uTam)
+      .mul(srcU.uRes.sub(1.0).div(srcU.uRes))
+      .add(float(0.5).div(srcU.uRes)).toVar();
+    const ruidoUv = vec2(hS.ruidoSuelo(q.mul(0.21)), hS.ruidoSuelo(q.mul(0.21).add(17.3))).sub(0.5).mul(srcU.uRuptura);
+    const su = suBase.add(ruidoUv.mul(1.4).div(srcU.uRes)).toVar();
+
+    const w0 = vec4(0.0).toVar();
+    const w4 = vec4(0.0).toVar();
+    const w5 = vec4(0.0).toVar();
+    if (srcU.uIndiceMezcla) {
+      const indF = srcU.uIndiceMezcla.sample(suBase).level(0.0).toVar();
+      const bitsF = int(floor(indF.r.mul(255.0).add(0.5))).toVar();
+      If(bitsF.bitAnd(int(1)).notEqual(int(0)), () => { w0.assign(srcU.uMezcla.sample(su).depth(int(0)).level(0.0)); });
+      If(bitsF.bitAnd(int(16)).notEqual(int(0)), () => { w4.assign(srcU.uMezcla.sample(su).depth(int(4)).level(0.0)); });
+      If(bitsF.bitAnd(int(32)).notEqual(int(0)), () => { w5.assign(srcU.uMezcla.sample(su).depth(int(5)).level(0.0)); });
+    } else {
+      w0.assign(srcU.uMezcla.sample(su).depth(int(0)).level(0.0));
+      w4.assign(srcU.uMezcla.sample(su).depth(int(4)).level(0.0));
+      w5.assign(srcU.uMezcla.sample(su).depth(int(5)).level(0.0));
+    }
+
+    const sumR = w0.a.add(w4.r).add(w4.g).add(w4.b).add(w4.a).add(w5.r).add(w5.g).add(w5.b);
+    const wDef = max(0.0, float(0.35).sub(sumR));
+    const totR = max(0.0001, sumR.add(wDef)).toConst();
+
+    const conRelieveBase = srcU.uPbrActivo.greaterThan(0.5).and(distCamF.lessThan(46.0)).select(float(1.0), float(0.0)).toConst();
+    const conRupturaDist = srcU.uRuptura.greaterThan(0.5).and(distCamF.lessThan(68.0)).select(float(1.0), float(0.0)).toConst();
 
     // Selección de las 2 capas de roca dominantes en registros escalares puros (sin arrays privados)
     const top = vec4(0.0).toVar();
@@ -1341,19 +1473,21 @@ export function materialFormacionAcantilado(terrenoMat, estilo, capaDefecto) {
       const nPertL = vec3(0.0).toVar();
       Loop({ start: 0, end: 3, type: 'int', condition: '<', name: 'eje' }, ({ eje }) => {
         const wE = eje.equal(0).select(tri.y, eje.equal(1).select(tri.x, tri.z));
-        If(wE.lessThanEqual(0.06), () => { Continue(); });
+        If(wE.lessThanEqual(0.001), () => { Continue(); });
         const uvE = eje.equal(0).select(uvY, eje.equal(1).select(uvX, uvZ));
         const dxE = eje.equal(0).select(dxY, eje.equal(1).select(dxX, dxZ));
         const dyE = eje.equal(0).select(dyY, eje.equal(1).select(dyX, dyZ));
-        const rupturaE = es0.and(wE.greaterThan(0.38)).select(srcU.uRuptura, float(0.0));
-        const res = hS.muestraCompleta(capa, uvE, dxE, dyE, rupturaE, conRelieve);
+        const esEjeDom = wE.greaterThanEqual(0.45);
+        const rupturaE = es0.and(esEjeDom).select(conRupturaDist, float(0.0));
+        const conRelieveE = esEjeDom.select(conRelieveBase, float(0.0));
+        const res = hS.muestraCompleta(capa, uvE, dxE, dyE, rupturaE, conRelieveE);
         const chE = res.get('ch'), npE = res.get('np');
         ch.addAssign(chE.mul(wE));
         np.addAssign(npE.mul(wE));
-        const g = conRelieve.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(wE), vec2(0.0));
+        const g = conRelieveE.greaterThan(0.5).select(npE.rg.mul(2.0).sub(1.0).mul(wE), vec2(0.0));
         nPertL.addAssign(eje.equal(0).select(vec3(g.x, 0.0, g.y), eje.equal(1).select(vec3(0.0, g.y, g.x), vec3(g.x, g.y, 0.0))));
       });
-      If(conRelieve.lessThan(0.5), () => { np.assign(vec4(0.5, 0.5, 0.94, 1.0)); });
+      If(conRelieveBase.lessThan(0.5), () => { np.assign(vec4(0.5, 0.5, 0.94, 1.0)); });
 
       const score = w.add(srcU.uPbrActivo.greaterThan(0.5).select(ch.a.mul(0.42), float(0.0)));
       If(es0, () => {

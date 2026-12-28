@@ -2360,6 +2360,7 @@ export class Escena3D {
     if (this.scene.fog) this.scene.fog.color.copy(niebla);
     this.scene.background = niebla.clone();
     if (this.terreno) this._luzTerreno(this.terreno.material);
+    if (this._matTerrenoCuevas) this._luzTerreno(this._matTerrenoCuevas);
     this._actualizarBrumaCalida();
     this._sincronizarAtmosferaVegetacion();
     if (!ibl) this.scene.environment = null;
@@ -2802,7 +2803,10 @@ export class Escena3D {
         activo: sig.post,
         bloom: sig.bloom,
         ssao: sig.ssao,
-        vignette: sig.post && perf.vignette
+        vignette: sig.post && perf.vignette,
+        fsr: sig.post && !!perf.fsr,
+        escalaEscena: perf.escalaEscena || 1,
+        nitidezFsr: perf.nitidezFsr != null ? perf.nitidezFsr : 0.24
       });
     }
 
@@ -3049,7 +3053,10 @@ export class Escena3D {
       activo: f.post,
       bloom: f.bloom,
       ssao: f.ssao,
-      vignette: f.post && perf.vignette
+      vignette: f.post && perf.vignette,
+      fsr: f.post && !!perf.fsr,
+      escalaEscena: perf.escalaEscena || 1,
+      nitidezFsr: perf.nitidezFsr != null ? perf.nitidezFsr : 0.24
     });
     this.post.actualizarAtmosfera(this._dia, this._ocaso, this._calidezTarde, this._mediodia);
   }
@@ -3310,6 +3317,8 @@ export class Escena3D {
 
   construirTerreno() {
     const esc = this.esc, t = esc.terreno, r = t.res;
+    if (this.terrenoCuevas) { this.gTerreno.remove(this.terrenoCuevas); this.terrenoCuevas.geometry.dispose(); this.terrenoCuevas = null; }
+    if (this._matTerrenoCuevas) { this._matTerrenoCuevas.dispose(); this._matTerrenoCuevas = null; }
     if (this.terreno) { this.gTerreno.remove(this.terreno); this.terreno.geometry.dispose(); }
     if (this.falda) { this.gTerreno.remove(this.falda); this.falda.geometry.dispose(); }
     const geo = new THREE.PlaneGeometry(t.tam, t.tam, r - 1, r - 1).rotateX(-Math.PI / 2);
@@ -3318,12 +3327,13 @@ export class Escena3D {
     const uv = geo.attributes.uv;
     for (let k = 0; k < uv.count; k++) uv.setXY(k, uv.getX(k) * t.tam / 6, uv.getY(k) * t.tam / 6);
     asegurarUV2(geo);
+    this._idxTerrenoBase = geo.index ? geo.index.array.slice() : null;
+    this._terrenoParticionado = false;
+    this._cajasCuevas = [];
     let m;
-    if (this.suelos) { this.mezcla = crearMezcla(r); m = materialTerreno(this.suelos, this.mezcla, esc, { calidad: this.o.calidad, sombraArboles: this.vegetacion.sombras }); this._luzTerreno(m); }
+    if (this.suelos) { this.mezcla = crearMezcla(r); m = materialTerreno(this.suelos, this.mezcla, esc, { calidad: this.o.calidad, sombraArboles: this.vegetacion.sombras, cuevas: false }); this._luzTerreno(m); }
     else { this.mezcla = null; m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, map: this.texSuelo }); }
     this.terreno = new THREE.Mesh(geo, m);
-    this._sincronizarShaderTerreno();
-    this._sincronizarCuevasTerreno();
     this.terreno.receiveShadow = true; this.terreno.castShadow = this.o.calidad === 'alta';
     this.terreno.name = 'terreno';
     this.terreno.renderOrder = 1; // el último de lo opaco: es lo más caro por píxel y así no se calcula donde queda tapado;
@@ -3332,6 +3342,7 @@ export class Escena3D {
     // dibujarse, y se dibujan trozos con el detalle según la distancia a la cámara (ver _trozosTerreno)
     this.adaptativo = this.o.detalleTerreno === 'adaptativo' && !this.o.editor;
     this.terreno.visible = !this.adaptativo;
+    this._sincronizarShaderTerreno();
     // Falda en los bordes para que el terreno parezca un bloque
     this.falda = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({ color: '#5b4a3a', roughness: 1, side: THREE.DoubleSide }));
     this.falda.visible = t.bordes !== 'infinito' || this.o.editor;
@@ -4051,6 +4062,10 @@ export class Escena3D {
     if (i0 < 2 || j0 < 2 || i1 > r - 3 || j1 > r - 3) this._montesSucios = true;
     if (this.pradera) this.pradera.invalidar(i0 === 0 && j0 === 0 && i1 === r - 1 && j1 === r - 1 ? null : reg);
     if (!soloColor) {
+      if (this._terrenoParticionado && this._idxTerrenoBase) {
+        this.terreno.geometry.setIndex(new THREE.BufferAttribute(this._idxTerrenoBase.slice(), 1));
+        this._terrenoParticionado = false;
+      }
       this.terreno.geometry.computeVertexNormals();
       this.terreno.geometry.computeBoundingSphere(); this.terreno.geometry.computeBoundingBox();
       this._actualizarFalda();
@@ -4071,9 +4086,14 @@ export class Escena3D {
     this.gTrozos = new THREE.Group(); this.gTrozos.name = 'terreno-trozos'; this.gTerreno.add(this.gTrozos);
     this.trozos = [];
     const src = this.terreno.geometry.attributes, P = src.position.array, Nn = src.normal.array, Cc = src.color.array, U = src.uv.array;
-    const n = Math.ceil((r - 1) / TROZO), paso = E.paso(this.esc);
+    const n = Math.ceil((r - 1) / TROZO), paso = E.paso(this.esc), m0 = -t.tam / 2;
+    const cajasCueva = (!this._matTerrenoCC0 && this._matTerrenoCuevas && this._cajasCuevas) ? this._cajasCuevas : [];
     for (let tj = 0; tj < n; tj++) for (let ti = 0; ti < n; ti++) {
       const i0 = ti * TROZO, j0 = tj * TROZO, i1 = Math.min(r - 1, i0 + TROZO), j1 = Math.min(r - 1, j0 + TROZO);
+      const tx0 = m0 + i0 * paso, tx1 = m0 + i1 * paso, tz0 = m0 + j0 * paso, tz1 = m0 + j1 * paso;
+      const matTrozo = cajasCueva.some(c => tx1 >= c.x0 && tx0 <= c.x1 && tz1 >= c.z0 && tz0 <= c.z1)
+        ? this._matTerrenoCuevas
+        : this.terreno.material;
       const tr = { niveles: [], cx: 0, cz: 0, cy: 0, nivel: -1 };
       for (const st of NIVELES) {
         const pos = [], nor = [], col = [], uv = [], idx = [];
@@ -4103,7 +4123,7 @@ export class Escena3D {
         g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
         g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
         g.setIndex(idx); g.computeBoundingSphere(); g.computeBoundingBox();
-        const m = new THREE.Mesh(g, this.terreno.material);
+        const m = new THREE.Mesh(g, matTrozo);
         m.receiveShadow = true; m.castShadow = this.terreno.castShadow; m.visible = false; m.name = 'terreno-trozo';
         this.gTrozos.add(m); tr.niveles.push(m);
       }
@@ -4958,7 +4978,9 @@ export class Escena3D {
   _sincronizarCuevasTerreno() {
     const u = this.terreno && this.terreno.material && this.terreno.material.userData && this.terreno.material.userData.u;
     if (!u || !u.uNumCuevas || !this.esc) return;
+    const t = this.esc.terreno, r = t.res, paso = E.paso(this.esc), m0 = -t.tam / 2;
     const cuevas = (this.esc.elementos || []).filter(e => e.tipo === 'cueva');
+    const cajas = [];
     let nBocas = 0;
     let nCams = 0;
     for (let i = 0; i < cuevas.length; i++) {
@@ -4979,6 +5001,8 @@ export class Escena3D {
         const profBoca = esp ? Math.min(esp.longitudTotal, Math.max(5.5 * s, wBoca * 1.4)) : Math.max(6, p.fondo || 18) * s;
         u.uCuevaPos.array[nBocas].set(el.x, baseY, el.z, rot);
         u.uCuevaDim.array[nBocas].set(wBoca, hBoca, profBoca, flagBoca);
+        const rad = Math.hypot(wBoca * 1.15, profBoca * 1.15) + paso * 2 + 3;
+        cajas.push({ x0: el.x - rad, x1: el.x + rad, z0: el.z - rad, z1: el.z + rad });
         nBocas++;
       }
 
@@ -4990,8 +5014,11 @@ export class Escena3D {
         // La boca de salida apunta hacia afuera en dirección +t (inversa a entrada)
         const thetaOut = Math.atan2(bs.tx, -bs.tz);
         const rotSalida = rot - thetaOut + Math.PI;
+        const profSalida = Math.max(5.0 * s, bs.halfW * 1.4);
         u.uCuevaPos.array[nBocas].set(wx, baseY, wz, rotSalida);
-        u.uCuevaDim.array[nBocas].set(bs.halfW, bs.alto, Math.max(5.0 * s, bs.halfW * 1.4), flagBoca);
+        u.uCuevaDim.array[nBocas].set(bs.halfW, bs.alto, profSalida, flagBoca);
+        const radS = Math.hypot(bs.halfW * 1.15, profSalida * 1.15) + paso * 2 + 3;
+        cajas.push({ x0: wx - radS, x1: wx + radS, z0: wz - radS, z1: wz + radS });
         nBocas++;
       }
 
@@ -5012,12 +5039,104 @@ export class Escena3D {
           const pack = u.uCuevaCamH.array[nCams >> 2];
           if (pack && typeof pack.setComponent === 'function') pack.setComponent(nCams & 3, rawH);
           else u.uCuevaCamH.array[nCams] = rawH;
+          const radC = m.halfW * 1.15 + paso * 2 + 2.5;
+          cajas.push({ x0: wx - radC, x1: wx + radC, z0: wz - radC, z1: wz + radC });
           nCams++;
         }
       }
     }
     u.uNumCuevas.value = nBocas;
     if (u.uNumCuevaCams) u.uNumCuevaCams.value = nCams;
+    this._cajasCuevas = cajas;
+
+    // Aislamiento de Discard(): el terreno principal no emite discard (Early-Z/FPK/LRZ); solo el parche de cuevas usa _matTerrenoCuevas
+    if ((nBocas === 0 && nCams === 0) || !this.suelos || this._matTerrenoCC0 || !this._idxTerrenoBase) {
+      if (this._terrenoParticionado && this._idxTerrenoBase && this.terreno && this.terreno.geometry) {
+        this.terreno.geometry.setIndex(new THREE.BufferAttribute(this._idxTerrenoBase.slice(), 1));
+        this._terrenoParticionado = false;
+      }
+      if (this.terrenoCuevas) this.terrenoCuevas.visible = false;
+      return;
+    }
+
+    if (!this._matTerrenoCuevas) {
+      this._matTerrenoCuevas = materialTerreno(this.suelos, this.mezcla, this.esc, {
+        calidad: this.o.calidad, cuevas: true, compartidos: u, propios: new Set()
+      });
+      this._luzTerreno(this._matTerrenoCuevas);
+    }
+
+    const baseIdx = this._idxTerrenoBase;
+    const segs = r - 1;
+    const idxMain = [];
+    const idxCueva = [];
+    const pos = this.terreno.geometry.attributes.position;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+
+    for (let cj = 0; cj < segs; cj++) {
+      const z0 = m0 + cj * paso, z1 = z0 + paso;
+      for (let ci = 0; ci < segs; ci++) {
+        const x0 = m0 + ci * paso, x1 = x0 + paso;
+        let enCueva = false;
+        for (let b = 0; b < cajas.length; b++) {
+          const c = cajas[b];
+          if (x1 >= c.x0 && x0 <= c.x1 && z1 >= c.z0 && z0 <= c.z1) { enCueva = true; break; }
+        }
+        const off = (cj * segs + ci) * 6;
+        if (enCueva) {
+          for (let q = 0; q < 6; q++) {
+            const vi = baseIdx[off + q];
+            idxCueva.push(vi);
+            const vx = pos.getX(vi), vy = pos.getY(vi), vz = pos.getZ(vi);
+            if (vx < minX) minX = vx; if (vx > maxX) maxX = vx;
+            if (vy < minY) minY = vy; if (vy > maxY) maxY = vy;
+            if (vz < minZ) minZ = vz; if (vz > maxZ) maxZ = vz;
+          }
+        } else {
+          for (let q = 0; q < 6; q++) idxMain.push(baseIdx[off + q]);
+        }
+      }
+    }
+
+    if (!idxCueva.length) {
+      if (this._terrenoParticionado) {
+        this.terreno.geometry.setIndex(new THREE.BufferAttribute(baseIdx.slice(), 1));
+        this._terrenoParticionado = false;
+      }
+      if (this.terrenoCuevas) this.terrenoCuevas.visible = false;
+      return;
+    }
+
+    const IndexCtor = baseIdx.constructor;
+    this.terreno.geometry.setIndex(new THREE.BufferAttribute(new IndexCtor(idxMain), 1));
+    this._terrenoParticionado = true;
+
+    const geoSrc = this.terreno.geometry;
+    let geoC;
+    if (!this.terrenoCuevas) {
+      geoC = new THREE.BufferGeometry();
+      for (const k of ['position', 'normal', 'color', 'uv', 'uv2']) {
+        if (geoSrc.attributes[k]) geoC.setAttribute(k, geoSrc.attributes[k]);
+      }
+      this.terrenoCuevas = new THREE.Mesh(geoC, this._matTerrenoCuevas);
+      this.terrenoCuevas.name = 'terreno-cuevas';
+      this.terrenoCuevas.renderOrder = 1;
+      this.terrenoCuevas.receiveShadow = true;
+      this.terrenoCuevas.castShadow = this.terreno.castShadow;
+      this.gTerreno.add(this.terrenoCuevas);
+    } else {
+      geoC = this.terrenoCuevas.geometry;
+      this.terrenoCuevas.material = this._matTerrenoCuevas;
+      this.terrenoCuevas.castShadow = this.terreno.castShadow;
+    }
+    geoC.setIndex(new THREE.BufferAttribute(new IndexCtor(idxCueva), 1));
+    if (!geoC.boundingBox) geoC.boundingBox = new THREE.Box3();
+    geoC.boundingBox.min.set(minX, minY, minZ);
+    geoC.boundingBox.max.set(maxX, maxY, maxZ);
+    if (!geoC.boundingSphere) geoC.boundingSphere = new THREE.Sphere();
+    geoC.boundingBox.getBoundingSphere(geoC.boundingSphere);
+    this.terrenoCuevas.visible = !this.adaptativo;
   }
   reconstruirElementos() {
     this._conArbolesMontes = null; // los bosques pueden haber cambiado de especie
@@ -5490,6 +5609,11 @@ export class Escena3D {
         matT.needsUpdate = true;
         this._matTerrenoCC0 = matT;
         if (this.terreno) {
+          if (this._terrenoParticionado && this._idxTerrenoBase && this.terreno.geometry) {
+            this.terreno.geometry.setIndex(new THREE.BufferAttribute(this._idxTerrenoBase.slice(), 1));
+            this._terrenoParticionado = false;
+          }
+          if (this.terrenoCuevas) this.terrenoCuevas.visible = false;
           this.terreno.material = matT;
           this.terreno.material.needsUpdate = true;
         }

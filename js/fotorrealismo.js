@@ -55,17 +55,20 @@ export const PERFILES_RENDIMIENTO = Object.freeze({
   movil: {
     id: 'movil', nombre: 'Móvil (rendimiento)',
     pixelRatioMax: 1.25, csm: false, cascadas: 1, mapaSombra: 1024,
-    bloom: false, ssao: false, vignette: false
+    bloom: false, ssao: false, vignette: false,
+    fsr: false, escalaEscena: 1.0, nitidezFsr: 0.25
   },
   equilibrado: {
     id: 'equilibrado', nombre: 'Equilibrado (60 FPS)',
     pixelRatioMax: 1.6, csm: true, cascadas: 3, mapaSombra: 2048,
-    bloom: true, ssao: false, vignette: true
+    bloom: true, ssao: false, vignette: true,
+    fsr: true, escalaEscena: 0.78, nitidezFsr: 0.24
   },
   cinematografico: {
     id: 'cinematografico', nombre: 'Cinematográfico (máximo)',
     pixelRatioMax: 2.0, csm: true, cascadas: 3, mapaSombra: 2048,
-    bloom: true, ssao: true, vignette: true
+    bloom: true, ssao: true, vignette: true,
+    fsr: true, escalaEscena: 0.75, nitidezFsr: 0.22
   }
 });
 

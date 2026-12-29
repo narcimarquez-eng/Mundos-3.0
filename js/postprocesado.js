@@ -80,6 +80,7 @@ export class PipelinePostprocesado {
     this.bloomPass = null;
     this.ldrRtt = null;
     this.fsrPass = null;
+    this._aguaGrafo = null;
     this._waterRT = null;
     this._modoAgua = false;
     this._configClave = '';
@@ -140,10 +141,14 @@ export class PipelinePostprocesado {
     return Math.floor(this._ancho * pr * esc) >= 4 && Math.floor(this._alto * pr * esc) >= 4;
   }
 
-  _claveGrafo(conAgua) {
+  _claveOpciones() {
     const usarFsr = this._usaFsrEfectivo();
     const escPct = usarFsr ? Math.round(THREE.MathUtils.clamp(this.o.escalaEscena, 0.5, 1.0) * 100) : 100;
-    return `${conAgua ? 1 : 0}|${this.o.ssao ? 1 : 0}|${this.o.bloom ? 1 : 0}|${this.o.vignette ? 1 : 0}|${escPct}`;
+    return `${this.o.ssao ? 1 : 0}|${this.o.bloom ? 1 : 0}|${this.o.vignette ? 1 : 0}|${escPct}`;
+  }
+
+  _claveGrafo(conAgua) {
+    return `${conAgua ? 1 : 0}|${this._claveOpciones()}`;
   }
 
   _inicializar() {
@@ -185,7 +190,26 @@ export class PipelinePostprocesado {
     return this._waterRT;
   }
 
+  _limpiarPasesAgua() {
+    const g = this._aguaGrafo;
+    if (!g) return;
+    if (g.fsrPass && g.fsrPass.dispose) {
+      try { g.fsrPass.dispose(); } catch (e) { /* nada */ }
+    }
+    if (g.ldrRtt && g.ldrRtt.dispose) {
+      try { g.ldrRtt.dispose(); } catch (e) { /* nada */ }
+    }
+    if (g.bloomPass && g.bloomPass.dispose) {
+      try { g.bloomPass.dispose(); } catch (e) { /* nada */ }
+    }
+    if (g.pipeline && g.pipeline.dispose) {
+      try { g.pipeline.dispose(); } catch (e) { /* nada */ }
+    }
+    this._aguaGrafo = null;
+  }
+
   _limpiarPases() {
+    this._limpiarPasesAgua();
     if (this.fsrPass && this.fsrPass.dispose) {
       try { this.fsrPass.dispose(); } catch (e) { /* nada */ }
     }
@@ -212,47 +236,96 @@ export class PipelinePostprocesado {
     this.fsrPass = null;
   }
 
+  _asegurarGrafoAgua() {
+    const clave = this._claveOpciones();
+    const rt = this._asegurarWaterRT();
+    if (this._aguaGrafo && this._aguaGrafo.clave === clave) return this._aguaGrafo;
+    this._limpiarPasesAgua();
+
+    const usarFsr = this._usaFsrEfectivo();
+    const escala = usarFsr ? THREE.MathUtils.clamp(this.o.escalaEscena, 0.5, 1.0) : 1.0;
+
+    const pipeline = new THREE.RenderPipeline(this.renderer);
+    pipeline.outputColorTransform = false;
+
+    let hdrNode = texture(rt.texture, screenUV);
+    let bloomPass = null;
+    if (this.o.bloom) {
+      const bloomInput = vec4(clamp(max(hdrNode.rgb, vec3(0.0)), vec3(0.0), vec3(32.0)), float(1.0));
+      bloomPass = bloom(bloomInput, this._uBloomFuerza, 0.40, this._uBloomUmbral);
+      if (typeof bloomPass.setResolutionScale === 'function') {
+        bloomPass.setResolutionScale(Math.max(0.35, escala * 0.5));
+      }
+      hdrNode = vec4(hdrNode.rgb.add(bloomPass.rgb), hdrNode.a);
+    }
+
+    let finalNode = renderOutput(hdrNode);
+    if (this.o.vignette) {
+      finalNode = gradacionVignetteTSL(
+        finalNode, screenUV,
+        this._uContraste, this._uSaturacion, this._uCalidez, this._uVignette
+      );
+    }
+
+    let ldrRtt = null;
+    let fsrPass = null;
+    if (usarFsr) {
+      ldrRtt = rtt(finalNode, null, null, {
+        type: THREE.UnsignedByteType,
+        depthBuffer: false,
+        resolutionScale: escala
+      });
+      fsrPass = fsr1(ldrRtt, this._uFsrNitidez, false);
+      if (fsrPass._easuRT && fsrPass._easuRT.texture) fsrPass._easuRT.texture.type = THREE.UnsignedByteType;
+      if (fsrPass._rcasRT && fsrPass._rcasRT.texture) fsrPass._rcasRT.texture.type = THREE.UnsignedByteType;
+      finalNode = fsrPass;
+    }
+
+    pipeline.outputNode = finalNode;
+    pipeline.needsUpdate = true;
+    this._aguaGrafo = { pipeline, bloomPass, ldrRtt, fsrPass, clave };
+    return this._aguaGrafo;
+  }
+
   _reconstruirGrafo(conAgua) {
     if (!this.pipeline) return;
-    const clave = this._claveGrafo(conAgua);
+    if (conAgua) {
+      this._modoAgua = true;
+      this._asegurarGrafoAgua();
+      return;
+    }
+    const clave = this._claveOpciones();
     if (clave === this._configClave) return;
     this._configClave = clave;
-    this._modoAgua = !!conAgua;
 
     this._limpiarPases();
 
     const usarFsr = this._usaFsrEfectivo();
     const escala = usarFsr ? THREE.MathUtils.clamp(this.o.escalaEscena, 0.5, 1.0) : 1.0;
 
-    let hdrNode;
-    if (conAgua) {
-      const rt = this._asegurarWaterRT();
-      hdrNode = texture(rt.texture, screenUV);
-    } else {
-      this.scenePass = pass(this.scene, this.camara);
-      if (usarFsr && typeof this.scenePass.setResolutionScale === 'function') {
-        this.scenePass.setResolutionScale(escala);
-      }
-      if (this.o.ssao) {
-        const escalaSsao = Math.max(0.35, Math.min(1.0, escala * 0.5));
-        this.prePass = pass(this.scene, this.camara);
-        this.prePass.transparent = false;
-        if (typeof this.prePass.setResolutionScale === 'function') this.prePass.setResolutionScale(escalaSsao);
-        this.prePass.setMRT(mrt({ output: packNormalToRGB(normalView) }));
-        const normTex = this.prePass.getTexture('output');
-        if (normTex) normTex.type = THREE.UnsignedByteType;
-        const preNormal = sample((uvNode) => unpackRGBToNormal(this.prePass.getTextureNode('output').sample(uvNode)));
-        const preDepth = this.prePass.getTextureNode('depth');
-        this.ssaoPass = ssao(preDepth, preNormal, this.camara);
-        this.ssaoPass.radius.value = 0.45;
-        this.ssaoPass.intensity.value = 1.25;
-        this.ssaoPass.bias.value = 0.025;
-        this.ssaoPass.samples.value = 12;
-        this.ssaoPass.resolutionScale = escalaSsao;
-        this.scenePass.contextNode = builtinAOContext(this.ssaoPass.getTextureNode().sample(screenUV).r);
-      }
-      hdrNode = this.scenePass.getTextureNode('output');
+    this.scenePass = pass(this.scene, this.camara);
+    if (usarFsr && typeof this.scenePass.setResolutionScale === 'function') {
+      this.scenePass.setResolutionScale(escala);
     }
+    if (this.o.ssao) {
+      const escalaSsao = Math.max(0.35, Math.min(1.0, escala * 0.5));
+      this.prePass = pass(this.scene, this.camara);
+      this.prePass.transparent = false;
+      if (typeof this.prePass.setResolutionScale === 'function') this.prePass.setResolutionScale(escalaSsao);
+      this.prePass.setMRT(mrt({ output: packNormalToRGB(normalView) }));
+      const normTex = this.prePass.getTexture('output');
+      if (normTex) normTex.type = THREE.UnsignedByteType;
+      const preNormal = sample((uvNode) => unpackRGBToNormal(this.prePass.getTextureNode('output').sample(uvNode)));
+      const preDepth = this.prePass.getTextureNode('depth');
+      this.ssaoPass = ssao(preDepth, preNormal, this.camara);
+      this.ssaoPass.radius.value = 0.45;
+      this.ssaoPass.intensity.value = 1.25;
+      this.ssaoPass.bias.value = 0.025;
+      this.ssaoPass.samples.value = 12;
+      this.ssaoPass.resolutionScale = escalaSsao;
+      this.scenePass.contextNode = builtinAOContext(this.ssaoPass.getTextureNode().sample(screenUV).r);
+    }
+    let hdrNode = this.scenePass.getTextureNode('output');
 
     if (this.o.bloom) {
       const bloomInput = vec4(clamp(max(hdrNode.rgb, vec3(0.0)), vec3(0.0), vec3(32.0)), float(1.0));
@@ -308,9 +381,10 @@ export class PipelinePostprocesado {
     this.gradePass.enabled = this.o.activo && this.o.vignette;
 
     if (this.pipeline) {
-      if (this._modoAgua) this._asegurarWaterRT();
-      if (this._claveGrafo(this._modoAgua) !== this._configClave) {
-        this._reconstruirGrafo(this._modoAgua);
+      if (this._waterRT) this._asegurarWaterRT();
+      if (this._claveOpciones() !== this._configClave) {
+        this._reconstruirGrafo(false);
+        if (this._modoAgua) this._asegurarGrafoAgua();
       }
     }
   }
@@ -345,10 +419,11 @@ export class PipelinePostprocesado {
       this._ancho = w;
       this._alto = h;
       this._pr = pr;
-      if (this._modoAgua) this._asegurarWaterRT();
+      if (this._waterRT) this._asegurarWaterRT();
     }
-    if (this._claveGrafo(this._modoAgua) !== this._configClave) {
-      this._reconstruirGrafo(this._modoAgua);
+    if (this._claveOpciones() !== this._configClave) {
+      this._reconstruirGrafo(false);
+      if (this._modoAgua) this._asegurarGrafoAgua();
     }
     if (this.ssaoPass) {
       const escalaBase = this._usaFsrEfectivo() ? THREE.MathUtils.clamp(this.o.escalaEscena, 0.5, 1.0) : 1.0;
@@ -364,6 +439,12 @@ export class PipelinePostprocesado {
     return !!(this.pipeline && !this._falloComposer && !this.softwareGl && this.o.activo && (this.o.bloom || this.o.ssao || this.o.vignette || this._usaFsrEfectivo()));
   }
 
+  _asegurarDestinoPantalla() {
+    if (this.renderer && typeof this.renderer.getRenderTarget === 'function' && this.renderer.getRenderTarget() !== null) {
+      this.renderer.setRenderTarget(null);
+    }
+  }
+
   render(camara) {
     const cam = camara || this.camara;
     if (!cam) return;
@@ -372,14 +453,19 @@ export class PipelinePostprocesado {
       try {
         if (this.dibujarEscena) {
           const rt = this._asegurarWaterRT();
+          this._asegurarDestinoPantalla();
           if (this.dibujarEscena(cam, rt)) {
-            if (!this._modoAgua) this._reconstruirGrafo(true);
+            this._modoAgua = true;
+            const gAgua = this._asegurarGrafoAgua();
+            this._asegurarDestinoPantalla();
             this._enPipeline = true;
-            try { this.pipeline.render(); } finally { this._enPipeline = false; this._framesPipeline++; }
+            try { gAgua.pipeline.render(); } finally { this._enPipeline = false; this._framesPipeline++; }
             return;
           }
         }
-        if (this._modoAgua) this._reconstruirGrafo(false);
+        this._modoAgua = false;
+        if (this._claveOpciones() !== this._configClave) this._reconstruirGrafo(false);
+        this._asegurarDestinoPantalla();
         this._enPipeline = true;
         try { this.pipeline.render(); } finally { this._enPipeline = false; this._framesPipeline++; }
         return;
@@ -388,7 +474,9 @@ export class PipelinePostprocesado {
         this._falloComposer = true;
       }
     }
+    this._asegurarDestinoPantalla();
     if (this.dibujarEscena && this.dibujarEscena(cam, null)) return;
+    this._asegurarDestinoPantalla();
     this.renderer.render(this.scene, cam);
   }
 
@@ -409,6 +497,7 @@ export class PipelinePostprocesado {
     if (aplicarSinRealismo) aplicarSinRealismo();
     const prevAutoClear = this.renderer.autoClear;
     this.renderer.autoClear = false;
+    this._asegurarDestinoPantalla();
     this.renderer.setScissorTest(true);
     this.renderer.setScissor(0, 0, sx, h);
     this.renderer.setViewport(0, 0, w, h);

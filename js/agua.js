@@ -158,7 +158,8 @@ export function materialAgua(opts) {
       a.assign(max(a, clamp(min(rap.mul(3.0), 1.0).mul(0.5).add(espumaRap.mul(0.45)), 0.0, 0.95)));
     });
 
-    a.mulAssign(smoothstep(-0.3, 0.02, prof));
+    const margenOrilla = uPlaya.greaterThan(0.5).select(float(-0.3), float(-0.025));
+    a.mulAssign(smoothstep(margenOrilla, 0.05, prof));
     a.mulAssign(float(1.0).sub(clamp(vUnion.x, 0.0, 1.0)));
     return vec4(rgb, a);
   };

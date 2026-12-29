@@ -772,7 +772,7 @@ registrarDibujo('agua', (el, ctx) => {
 registrarDibujo('lago', (el, ctx) => {
   const p = el.props;
   // disco con anillos (para que la hondura varíe de la orilla al centro) y uv en metros
-  const geo = new THREE.RingGeometry(0.01, p.radio * 1.35, 72, 18).rotateX(-Math.PI / 2); // la orilla la marca el terreno
+  const geo = new THREE.RingGeometry(0.01, p.radio * 1.35, 96, 32).rotateX(-Math.PI / 2); // la orilla la marca el terreno
   const uvs = geo.attributes.uv, pos = geo.attributes.position;
   for (let i = 0; i < pos.count; i++) uvs.setXY(i, pos.getX(i) / 9, pos.getZ(i) / 9);
   const nivel = ctx.baseY + (p.nivel || 0) + 0.05;
@@ -790,7 +790,7 @@ registrarDibujo('lago', (el, ctx) => {
     ? ctx.materialLava({ color: p.color })
     : (p.congelada
       ? ctx.materialHielo({ colorHondo: '#' + hondo.getHexString(), colorSomero: '#cde5f0', hondura: 1.6, escarcha: escLago, clave: 'hielo_lago' + hondo.getHexString() + '_e' + escLago.toFixed(2) })
-      : ctx.materialAgua({ colorHondo: '#' + hondo.getHexString(), colorSomero: '#4f8a80', hondura: 1.6, clave: 'lago' + hondo.getHexString() }));
+      : ctx.materialAgua({ colorHondo: '#' + hondo.getHexString(), colorSomero: '#4f8a80', hondura: 1.6, flujo: [0.16, -0.22], clave: 'lago' + hondo.getHexString() }));
   const m = new THREE.Mesh(geo, matLago);
   m.position.y = (p.nivel || 0) + 0.05; m.receiveShadow = true; m.renderOrder = 2;
   m.userData.aguaLago = true; // lámina clásica: se oculta si este lago lo dibuja WateryJS (agua realista)
@@ -3129,6 +3129,7 @@ export class Escena3D {
     const muestra = this._muestraPipelines();
     for (const [o] of cielos) o.material = null;
     for (const o of muestra.keys()) { o.frustumCulled = false; o.layers.enable(0); }
+    const targetComp = usarTargetPost ? this.post.scenePass.renderTarget : bufferAgua;
     if (usarTargetPost) {
       r.setRenderTarget(this.post.scenePass.renderTarget);
       r.toneMapping = THREE.NoToneMapping;
@@ -3136,8 +3137,9 @@ export class Escena3D {
     } else if (bufferAgua) {
       r.setRenderTarget(bufferAgua);
     }
+    let listos = null;
     try {
-      const listos = typeof r.compileAsync === 'function' ? r.compileAsync(this.scene, camara) : Promise.resolve();
+      listos = typeof r.compileAsync === 'function' ? r.compileAsync(this.scene, camara) : Promise.resolve();
       await Promise.race([listos, new Promise(res => setTimeout(res, maximo))]);
     } finally {
       r.toneMapping = tmAntes;
@@ -3146,7 +3148,14 @@ export class Escena3D {
       for (const [o, a] of muestra) { o.layers.mask = a.mascara; o.frustumCulled = a.recorte; }
       for (const [o, m] of cielos) o.material = m;
     }
-    if (bufferAgua) bufferAgua.dispose();
+    if (bufferAgua || targetComp) {
+      Promise.resolve(listos).catch(() => {}).finally(() => {
+        if (targetComp && typeof r.getRenderTarget === 'function' && r.getRenderTarget() === targetComp) {
+          r.setRenderTarget(antes);
+        }
+        if (bufferAgua) bufferAgua.dispose();
+      });
+    }
     fase('programas');
 
     await cola.subir(r, ceder);
@@ -3192,6 +3201,11 @@ export class Escena3D {
       if (this.csm) this.csm._turnoForzado = true;
       if (this.lagosWatery) this.lagosWatery.siempre = true;
       this.render(camara);
+      if (this.lagosWatery && this.post && this.post._modoAgua) {
+        const lwPrev = this.lagosWatery;
+        this.lagosWatery = null;
+        try { this.render(camara); } finally { this.lagosWatery = lwPrev; }
+      }
     } catch (e) {
       console.warn('[Escena3D] preparar:', e);
     } finally {

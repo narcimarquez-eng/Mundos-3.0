@@ -12,6 +12,7 @@
 //  · un río con «rápidos realistas» (camino.realista; WorldAPI paths[].realistic): tramo de ~42 m con rápidos
 //    (createRapids) cuyo campo de corriente rodea las rocas del río y deja espuma detrás.
 import * as THREE from 'three';
+import { esWebGPUNativo } from './motor-webgpu.js';
 
 const MAX_LAGOS = 4;          // límite de WateryJS (masas de agua visibles a la vez)
 const DIST_MAX = 650;         // m: más lejos del borde no merece la pena la pasada extra

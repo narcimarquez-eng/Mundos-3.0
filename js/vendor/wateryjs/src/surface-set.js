@@ -28,13 +28,20 @@ export function createSurfaceSet({ renderer, screen, camera, uniforms, expected,
     if (v.ready) return null
     return v.job ??= (async () => {
       const { mesh } = v, visible = mesh.visible
+      const targetAtCompile = renderer.isWebGPURenderer && typeof renderer.getRenderTarget === 'function' ? renderer.getRenderTarget() : null
       mesh.visible = true
       mesh.onBeforeRender()
       let job
       try { job = renderer.isWebGPURenderer ? renderer.compileAsync(mesh, camera, screen) : renderer.compile(mesh, camera, screen) }
       finally { mesh.visible = visible }
-      if (renderer.isWebGPURenderer) await job
-      else for (;;) {
+      if (renderer.isWebGPURenderer) {
+        try { await job }
+        finally {
+          if (targetAtCompile !== null && typeof renderer.getRenderTarget === 'function' && renderer.getRenderTarget() === targetAtCompile) {
+            renderer.setRenderTarget(null)
+          }
+        }
+      } else for (;;) {
         // Own poll: compileAsync() throws from a timer after a disposal.
         const program = !disposed && renderer.properties.get(mesh.material).currentProgram
         if (!program || program.isReady()) break

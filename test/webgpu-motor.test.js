@@ -610,18 +610,58 @@ test('PipelinePostprocesado activa FSR1Node (0.78×) y escala BloomNode (<= 0.5�
     assert.strictEqual(post.pipeline.outputNode, post.fsrPass, 'la salida del pipeline debe ser FSR1Node');
 
     // Con agua realista (WateryJS), _waterRT también debe escalarse a escalaEscena y redimensionarse in-place
+    // sin destruir scenePass ni fsrPass al alternar entre agua y escena normal
+    const scenePassOrig = post.scenePass;
+    const fsrPassOrig = post.fsrPass;
     const rtAgua = post._asegurarWaterRT();
     const texAgua = rtAgua.texture;
     assert.strictEqual(rtAgua.width, 780, '_waterRT debe escalarse a floor(1000 * 0.78) = 780');
     assert.strictEqual(rtAgua.height, 585, '_waterRT debe escalarse a floor(750 * 0.78) = 585');
     post._reconstruirGrafo(true);
-    assert.ok(post.fsrPass, 'FSR1 debe seguir activo en modo agua realista');
+    assert.ok(post._aguaGrafo && post._aguaGrafo.fsrPass, 'FSR1 debe estar activo en el grafo de agua realista');
+    assert.strictEqual(post.scenePass, scenePassOrig, 'activar grafo de agua no debe destruir scenePass');
+    assert.strictEqual(post.fsrPass, fsrPassOrig, 'activar grafo de agua no debe destruir fsrPass de escena');
     post.configurar({ escalaEscena: 0.75 });
     assert.strictEqual(post._waterRT.width, 750, 'configurar({ escalaEscena: 0.75 }) debe redimensionar _waterRT a 750');
     assert.strictEqual(post._waterRT.height, 562, 'configurar({ escalaEscena: 0.75 }) debe redimensionar _waterRT a 562');
     assert.strictEqual(post._waterRT.texture, texAgua, '_waterRT debe redimensionarse in-place conservando su textura');
+    assert.ok(post._aguaGrafo && post._aguaGrafo.fsrPass, 'configurar debe reconstruir el grafo de agua activo con FSR1');
+
+    // Blindaje ante fugas asíncronas de compileAsync: render() debe restablecer renderTarget a null
+    // antes de dibujarEscena y antes de ejecutar RenderPipeline (con agua y sin agua)
+    let targetActual = post._waterRT;
+    rend.getRenderTarget = () => targetActual;
+    rend.setRenderTarget = rt => { targetActual = rt; };
+    const llamadasRender = [];
+    post._aguaGrafo.pipeline.render = () => { llamadasRender.push(['agua', targetActual]); };
+    post.pipeline.render = () => { llamadasRender.push(['escena', targetActual]); };
+    post.dibujarEscena = (_cam, destino) => {
+      llamadasRender.push(['dibujarEscena', targetActual, destino === post._waterRT]);
+      targetActual = destino; // simular fuga asíncrona de compileAsync
+      return true;
+    };
+    post.render(cam);
+    assert.deepStrictEqual(llamadasRender, [
+      ['dibujarEscena', null, true],
+      ['agua', null]
+    ], 'con agua realista, render() debe asegurar destino null antes de dibujarEscena y antes de gAgua.pipeline.render()');
+
+    llamadasRender.length = 0;
+    targetActual = post._waterRT;
+    post.dibujarEscena = () => {
+      llamadasRender.push(['dibujarEscenaOff', targetActual]);
+      targetActual = post._waterRT;
+      return false;
+    };
+    post.render(cam);
+    assert.deepStrictEqual(llamadasRender, [
+      ['dibujarEscenaOff', null],
+      ['escena', null]
+    ], 'sin agua realista, render() debe asegurar destino null antes de pipeline.render()');
+    post.dibujarEscena = null;
 
     post.dispose();
+    assert.strictEqual(post._aguaGrafo, null, 'dispose debe liberar _aguaGrafo');
     assert.strictEqual(post.fsrPass, null, 'dispose debe liberar fsrPass');
     assert.strictEqual(post.ldrRtt, null, 'dispose debe liberar ldrRtt');
     assert.strictEqual(post.bloomPass, null, 'dispose debe liberar bloomPass');
@@ -631,5 +671,20 @@ test('PipelinePostprocesado activa FSR1Node (0.78×) y escala BloomNode (<= 0.5�
     if (prevLoc === undefined) delete globalThis.location; else globalThis.location = prevLoc;
     if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
   }
+});
+
+test('wateryDisponible habilita WateryJS en WebGPU nativo y lo desactiva fuera de WebGPU', async () => {
+  const { wateryDisponible } = await cargar('js/lago-wateryjs.js');
+  assert.strictEqual(
+    wateryDisponible({ isWebGPURenderer: true, backend: { isWebGPUBackend: true } }),
+    true,
+    'debe activar agua realista en WebGPURenderer nativo'
+  );
+  assert.strictEqual(
+    wateryDisponible({ isWebGPURenderer: true, backend: { isWebGPUBackend: false } }),
+    false,
+    'debe desactivar agua realista si no es backend WebGPU nativo'
+  );
+  assert.strictEqual(wateryDisponible(null), false, 'renderer nulo no admite WateryJS');
 });
 

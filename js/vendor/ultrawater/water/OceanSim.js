@@ -1,7 +1,7 @@
 import * as THREE from 'three/webgpu';
 import {
   Fn, If, struct, float, int, uint, vec2, vec4, ivec2, uvec2,
-  uniform, texture, mrt, uv,
+  uniform, texture, mrt, screenCoordinate,
   cos, sin, sqrt, log, exp, pow, tanh, atan, abs, floor, fract,
   min, max, mix, clamp, length, bitAnd, bitXor, shiftRight
 } from 'three/tsl';
@@ -224,8 +224,8 @@ export class OceanSim {
 
     const initFrag = Fn(() => {
       const p = ivec2(
-        clamp(floor(uv().x.mul(N)).toInt(), int(0), int(N - 1)),
-        clamp(floor(uv().y.mul(H_TOTAL)).toInt(), int(0), int(H_TOTAL - 1))
+        clamp(floor(screenCoordinate.x).toInt(), int(0), int(N - 1)),
+        clamp(floor(screenCoordinate.y).toInt(), int(0), int(H_TOTAL - 1))
       );
       const c = p.y.div(int(N));
       const id = ivec2(p.x, p.y.sub(c.mul(int(N))));
@@ -242,8 +242,8 @@ export class OceanSim {
 
     const evolvePair = Fn(() => {
       const p = ivec2(
-        clamp(floor(uv().x.mul(N)).toInt(), int(0), int(N - 1)),
-        clamp(floor(uv().y.mul(H_TOTAL)).toInt(), int(0), int(H_TOTAL - 1))
+        clamp(floor(screenCoordinate.x).toInt(), int(0), int(N - 1)),
+        clamp(floor(screenCoordinate.y).toInt(), int(0), int(H_TOTAL - 1))
       );
       const c = p.y.div(int(N));
       const L = pickVec4(this.uLength, c);
@@ -276,73 +276,90 @@ export class OceanSim {
     }));
 
     // --- Pass 3: Stockham radix-2 IFFT (ping <-> pong MRT: out0, out1) ---
-    this.uFftIn0 = texture(this.ping.textures[0]);
-    this.uFftIn1 = texture(this.ping.textures[1]);
-    this.uSub = uniform(2, 'int');
-    this.uVertical = uniform(0, 'int');
-
-    const fftPair = Fn(() => {
-      const p = ivec2(
-        clamp(floor(uv().x.mul(N)).toInt(), int(0), int(N - 1)),
-        clamp(floor(uv().y.mul(H_TOTAL)).toInt(), int(0), int(H_TOTAL - 1))
-      );
-      const isVert = this.uVertical.equal(int(1));
-      const idx = isVert.select(bitAnd(p.y, int(N - 1)), p.x);
-      const hs = shiftRight(this.uSub, int(1));
-      const e = idx.div(this.uSub).mul(hs).add(bitAnd(idx, hs.sub(int(1))));
-      const base = p.y.sub(idx);
-      const pe = ivec2(isVert.select(p.x, e), isVert.select(base.add(e), p.y));
-      const po = ivec2(isVert.select(p.x, e.add(int(N / 2))), isVert.select(base.add(e).add(int(N / 2)), p.y));
-      const a = float(bitAnd(idx, this.uSub.sub(int(1)))).div(float(this.uSub)).mul(2.0 * PI);
-      const tw = vec2(cos(a), sin(a));
-      const e0 = fetchNearest(this.uFftIn0, pe, N, H_TOTAL);
-      const o0 = fetchNearest(this.uFftIn0, po, N, H_TOTAL);
-      const e1 = fetchNearest(this.uFftIn1, pe, N, H_TOTAL);
-      const o1 = fetchNearest(this.uFftIn1, po, N, H_TOTAL);
-      return PairVec4(
-        vec4(e0.xy.add(cmul(tw, o0.xy)), e0.zw.add(cmul(tw, o0.zw))),
-        vec4(e1.xy.add(cmul(tw, o1.xy)), e1.zw.add(cmul(tw, o1.zw)))
-      );
-    })();
-    this.fftMat = tslPass(mrt({
-      out0: fftPair.get('a'),
-      out1: fftPair.get('b'),
-    }));
+    // In WebGPU, mutating uniforms on one shared material inside a loop overwrites
+    // the uniform buffer for every pass queued in the same frame. Bake one material
+    // per stage (fixed dir, sub, and source ping/pong textures).
+    const makeFftMat = (dir, sub, srcRt) => {
+      const uIn0 = texture(srcRt.textures[0]);
+      const uIn1 = texture(srcRt.textures[1]);
+      const fftPair = Fn(() => {
+        const p = ivec2(
+          clamp(floor(screenCoordinate.x).toInt(), int(0), int(N - 1)),
+          clamp(floor(screenCoordinate.y).toInt(), int(0), int(H_TOTAL - 1))
+        );
+        const isVert = dir === 1;
+        const idx = isVert ? bitAnd(p.y, int(N - 1)) : p.x;
+        const hs = sub >> 1;
+        const e = idx.div(int(sub)).mul(int(hs)).add(bitAnd(idx, int(hs - 1)));
+        const pe = isVert ? ivec2(p.x, p.y.sub(idx).add(e)) : ivec2(e, p.y);
+        const po = isVert ? ivec2(p.x, p.y.sub(idx).add(e).add(int(N / 2))) : ivec2(e.add(int(N / 2)), p.y);
+        const a = float(bitAnd(idx, int(sub - 1))).mul((2.0 * PI) / sub);
+        const tw = vec2(cos(a), sin(a));
+        const e0 = fetchNearest(uIn0, pe, N, H_TOTAL);
+        const o0 = fetchNearest(uIn0, po, N, H_TOTAL);
+        const e1 = fetchNearest(uIn1, pe, N, H_TOTAL);
+        const o1 = fetchNearest(uIn1, po, N, H_TOTAL);
+        return PairVec4(
+          vec4(e0.xy.add(cmul(tw, o0.xy)), e0.zw.add(cmul(tw, o0.zw))),
+          vec4(e1.xy.add(cmul(tw, o1.xy)), e1.zw.add(cmul(tw, o1.zw)))
+        );
+      })();
+      return tslPass(mrt({
+        out0: fftPair.get('a'),
+        out1: fftPair.get('b'),
+      }));
+    };
+    this.fftMats = [];
+    for (let dir = 0; dir < 2; dir++) {
+      for (let s = 1; s <= LOG_N; s++) {
+        const step = dir * LOG_N + (s - 1);
+        const srcRt = (step & 1) === 0 ? this.ping : this.pong;
+        this.fftMats.push(makeFftMat(dir, 1 << s, srcRt));
+      }
+    }
+    this.fftMat = this.fftMats[0];
 
     // --- Pass 4: Assemble Displacement & Slope per cascade (MRT: outDisp, outSlope) ---
-    this.uAsmIn0 = texture(this.ping.textures[0]);
-    this.uAsmIn1 = texture(this.ping.textures[1]);
-    this.uPrev = texture(this.out[0][0].textures[0]);
-    this.uCascade = uniform(0, 'int');
+    // Since LOG_N * 2 is even, the final IFFT output always lands back in this.ping.
+    const uAsmIn0 = texture(this.ping.textures[0]);
+    const uAsmIn1 = texture(this.ping.textures[1]);
     this.uLambda = uniform(1.0);
     this.uDt = uniform(0.0);
     this.uFoamRecovery = uniform(0.45);
 
-    const asmPair = Fn(() => {
-      const id = ivec2(
-        clamp(floor(uv().x.mul(N)).toInt(), int(0), int(N - 1)),
-        clamp(floor(uv().y.mul(N)).toInt(), int(0), int(N - 1))
-      );
-      const p = ivec2(id.x, id.y.add(this.uCascade.mul(int(N))));
-      const s = bitAnd(id.x.add(id.y), int(1)).equal(int(0)).select(float(1.0), float(-1.0));
-      const a = fetchNearest(this.uAsmIn0, p, N, H_TOTAL).mul(s);
-      const b = fetchNearest(this.uAsmIn1, p, N, H_TOTAL).mul(s);
-      const dxx = this.uLambda.mul(b.z);
-      const dzz = this.uLambda.mul(b.w);
-      const dxz = this.uLambda.mul(a.w);
-      const jac = float(1.0).add(dxx).mul(float(1.0).add(dzz)).sub(dxz.mul(dxz));
-      const slope = b.xy.div(max(vec2(float(1.0).add(dxx), float(1.0).add(dzz)), vec2(0.2)));
-      const prev = fetchNearest(this.uPrev, id, N, N).w;
-      const turb = min(jac, prev.add(this.uDt.mul(this.uFoamRecovery).div(max(jac, 0.5))));
-      return PairVec4(
-        vec4(this.uLambda.mul(a.x), a.z, this.uLambda.mul(a.y), turb),
-        vec4(slope, slope.mul(slope))
-      );
-    })();
-    this.assembleMat = tslPass(mrt({
-      outDisp: asmPair.get('a'),
-      outSlope: asmPair.get('b'),
-    }));
+    const makeAsmMat = (c, prevParity) => {
+      const uPrev = texture(this.out[c][prevParity].textures[0]);
+      const asmPair = Fn(() => {
+        const id = ivec2(
+          clamp(floor(screenCoordinate.x).toInt(), int(0), int(N - 1)),
+          clamp(floor(screenCoordinate.y).toInt(), int(0), int(N - 1))
+        );
+        const p = ivec2(id.x, id.y.add(int(c * N)));
+        const s = bitAnd(id.x.add(id.y), int(1)).equal(int(0)).select(float(1.0), float(-1.0));
+        const a = fetchNearest(uAsmIn0, p, N, H_TOTAL).mul(s);
+        const b = fetchNearest(uAsmIn1, p, N, H_TOTAL).mul(s);
+        const dxx = this.uLambda.mul(b.z);
+        const dzz = this.uLambda.mul(b.w);
+        const dxz = this.uLambda.mul(a.w);
+        const jac = float(1.0).add(dxx).mul(float(1.0).add(dzz)).sub(dxz.mul(dxz));
+        const slope = b.xy.div(max(vec2(float(1.0).add(dxx), float(1.0).add(dzz)), vec2(0.2)));
+        const prev = fetchNearest(uPrev, id, N, N).w;
+        const turb = min(jac, prev.add(this.uDt.mul(this.uFoamRecovery).div(max(jac, 0.5))));
+        return PairVec4(
+          vec4(this.uLambda.mul(a.x), a.z, this.uLambda.mul(a.y), turb),
+          vec4(slope, slope.mul(slope))
+        );
+      })();
+      return tslPass(mrt({
+        outDisp: asmPair.get('a'),
+        outSlope: asmPair.get('b'),
+      }));
+    };
+    this.assembleMats = [
+      this.out.map((_, c) => makeAsmMat(c, 0)),
+      this.out.map((_, c) => makeAsmMat(c, 1)),
+    ];
+    this.assembleMat = this.assembleMats[0][0];
 
     this.quad = new FullscreenQuad(this.initMat);
 
@@ -379,30 +396,19 @@ export class OceanSim {
     q.render(r, this.ping);
 
     timer?.begin('sim.fft');
-    let src = this.ping, dst = this.pong;
-    q.material = this.fftMat;
-    for (let dir = 0; dir < 2; dir++) {
-      this.uVertical.value = dir;
-      for (let s = 1; s <= LOG_N; s++) {
-        this.uSub.value = 1 << s;
-        this.uFftIn0.value = src.textures[0];
-        this.uFftIn1.value = src.textures[1];
-        q.render(r, dst);
-        [src, dst] = [dst, src];
-      }
+    for (let step = 0; step < this.fftMats.length; step++) {
+      q.material = this.fftMats[step];
+      q.render(r, (step & 1) === 0 ? this.pong : this.ping);
     }
 
     timer?.begin('sim.assemble');
-    this.uAsmIn0.value = src.textures[0];
-    this.uAsmIn1.value = src.textures[1];
     this.uLambda.value = p.choppiness;
     this.uDt.value = dt;
     this.uFoamRecovery.value = p.foamRecovery;
-    q.material = this.assembleMat;
     const next = this.parity ^ 1;
+    const asmSet = this.assembleMats[this.parity];
     for (let c = 0; c < this.out.length; c++) {
-      this.uCascade.value = c;
-      this.uPrev.value = this.out[c][this.parity].textures[0];
+      q.material = asmSet[c];
       q.render(r, this.out[c][next]);
       this.displacement[c] = this.out[c][next].textures[0];
       this.slope[c] = this.out[c][next].textures[1];

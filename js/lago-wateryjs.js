@@ -493,7 +493,8 @@ export class LagosWatery {
       return { id: el.id, minX: el.x - r, maxX: el.x + r, minZ: el.z - r, maxZ: el.z + r, shape: 'ellipse', offset: nivel };
     });
     if (poza) bodies.push(poza);
-    const firma = bodies.map(b => [b.id, b.minX, b.minZ, b.maxX, b.offset].map(v => typeof v === 'number' ? v.toFixed(2) : v).join(':')).join('|');
+    // La firma se ordena por id para no reenviar las mismas masas de agua solo por cambiar el orden de cercanía
+    const firma = bodies.map(b => [b.id, b.minX, b.minZ, b.maxX, b.offset].map(v => typeof v === 'number' ? v.toFixed(2) : v).join(':')).sort().join('|');
     if (firma !== this._firma) {
       this._firma = firma;
       this.activos = bodies.map(b => b.id).filter(id => !String(id).startsWith('cascada:'));

@@ -138,23 +138,40 @@ export class MarOceanico {
       return vec4(xzO.x.add(dO.x), yFinal, xzO.y.add(dO.z), profO);
     })();
 
+    const vXZ0 = varying(
+      Fn(() => {
+        const localO = positionGeometry.xz;
+        const rO = length(localO);
+        const escO = rO.greaterThan(EXTERIOR * 2).select(float(1.0), u.uMalla.x);
+        return cameraPosition.xz.add(localO.mul(escO));
+      })(),
+      'vMarXZ'
+    );
     const vData = varying(vertData, 'vMarData');
     const vAlturaO = varying(vertData.y, 'vMarAltura');
     m.positionNode = vertData.xyz;
 
     const fragMar = Fn(() => {
-      const vXZ = vData.xz;
+      const vXZ = vXZ0;
       const vProfO = vData.w;
       const amF = amortiguadoTSL(vProfO, u.uAmortigua);
-      const s0 = u.uSlope0.sample(vXZ.div(u.uLongitudes.x)).mul(amF.x);
-      const s1 = u.uSlope1.sample(vXZ.div(u.uLongitudes.y)).mul(amF.y);
-      const s2 = u.uSlope2.sample(vXZ.div(u.uLongitudes.z)).mul(amF.z);
-      const s3 = u.uSlope3.sample(vXZ.div(u.uLongitudes.w)).mul(amF.z);
-      const pendO = s0.xy.add(s1.xy).add(s2.xy).add(s3.xy);
-      const varO = max(s0.zw.sub(s0.xy.mul(s0.xy)), vec2(0.0))
-        .add(max(s1.zw.sub(s1.xy.mul(s1.xy)), vec2(0.0)))
-        .add(max(s2.zw.sub(s2.xy.mul(s2.xy)), vec2(0.0)))
-        .add(max(s3.zw.sub(s3.xy.mul(s3.xy)), vec2(0.0)));
+      const s0 = u.uSlope0.sample(vXZ.div(u.uLongitudes.x));
+      const s1 = u.uSlope1.sample(vXZ.div(u.uLongitudes.y));
+      const s2 = u.uSlope2.sample(vXZ.div(u.uLongitudes.z));
+      const s3 = u.uSlope3.sample(vXZ.div(u.uLongitudes.w));
+      const s0xy = s0.xy.mul(amF.x);
+      const s1xy = s1.xy.mul(amF.y);
+      const s2xy = s2.xy.mul(amF.z);
+      const s3xy = s3.xy.mul(amF.z);
+      const s0zw = s0.zw.mul(amF.x.mul(amF.x));
+      const s1zw = s1.zw.mul(amF.y.mul(amF.y));
+      const s2zw = s2.zw.mul(amF.z.mul(amF.z));
+      const s3zw = s3.zw.mul(amF.z.mul(amF.z));
+      const pendO = s0xy.add(s1xy).add(s2xy).add(s3xy);
+      const varO = max(s0zw.sub(s0xy.mul(s0xy)), vec2(0.0))
+        .add(max(s1zw.sub(s1xy.mul(s1xy)), vec2(0.0)))
+        .add(max(s2zw.sub(s2xy.mul(s2xy)), vec2(0.0)))
+        .add(max(s3zw.sub(s3xy.mul(s3xy)), vec2(0.0)));
       const nMundoO = normalize(vec3(pendO.x.negate(), 1.0, pendO.y.negate()));
 
       const t0 = u.uDisp0.sample(vXZ.div(u.uLongitudes.x)).w;
@@ -276,7 +293,7 @@ export class MarOceanico {
     const s = this.sim;
     s.h0RT.dispose(); s.ping.dispose(); s.pong.dispose();
     for (const par of s.out) for (const rt of par) rt.dispose();
-    for (const m of [s.initMat, s.evolveMat, s.fftMat, s.assembleMat]) m.dispose();
+    for (const m of [s.initMat, s.evolveMat, ...(s.fftMats || [s.fftMat]), ...((s.assembleMats || []).flat())]) if (m) m.dispose();
   }
 }
 

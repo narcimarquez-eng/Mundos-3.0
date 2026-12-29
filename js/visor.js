@@ -512,19 +512,6 @@ function mostrar(nuevo) {
   if (vista) irA(vista);
 }
 
-(async function arrancar() {
-  redimensionar();
-  // ?plantilla=desierto&semilla=7: abre una plantilla nueva sin guardarla (para probar)
-  const qs = new URLSearchParams(location.search);
-  if (qs.get('plantilla') && E.PLANTILLAS[qs.get('plantilla')]) { mostrar(E.crear({ plantilla: qs.get('plantilla'), semilla: +qs.get('semilla') || 1, nombre: E.PLANTILLAS[qs.get('plantilla')].nombre })); return; }
-  const id = qs.get('id') || localStorage.getItem('escenarios.actual');
-  let datos = null;
-  try { if (id) datos = await A.cargarEscenario(id); } catch (e) { console.error(e); }
-  if (!datos) { try { const l = await A.listar(); if (l[0]) datos = await A.cargarEscenario(l[0].id); } catch (e) { /* nada */ } }
-  if (datos) mostrar(E.deserializar(datos).escenario);
-  else { mostrar(E.crear({ plantilla: 'rally', semilla: 4242, nombre: 'Circuito de ejemplo' })); aviso('No hay escenarios guardados: se muestra uno de ejemplo'); }
-})();
-
 // Acceso público de API y depuración desde la consola / integraciones
 window.__visor = { get esc() { return esc; }, get escena() { return escena; }, camara, orbita, usarModo, mirada, THREE };
 crearMundoAPI({
@@ -534,3 +521,26 @@ crearMundoAPI({
   camara, orbita,
   abrir: mostrar, usarModo, redimensionar
 });
+
+(async function arrancar() {
+  redimensionar();
+  // ?plantilla=desierto&semilla=7: abre una plantilla nueva sin guardarla (para probar)
+  const qs = new URLSearchParams(location.search);
+  const bp = qs.get('blueprint');
+  if (bp && window.WorldAPI && typeof window.WorldAPI.loadBlueprint === 'function') {
+    try {
+      const r = await fetch(bp);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const json = await r.json();
+      await window.WorldAPI.loadBlueprint(json);
+      return;
+    } catch (e) { console.error(e); aviso('No se pudo cargar ' + bp); }
+  }
+  if (qs.get('plantilla') && E.PLANTILLAS[qs.get('plantilla')]) { mostrar(E.crear({ plantilla: qs.get('plantilla'), semilla: +qs.get('semilla') || 1, nombre: E.PLANTILLAS[qs.get('plantilla')].nombre })); return; }
+  const id = qs.get('id') || localStorage.getItem('escenarios.actual');
+  let datos = null;
+  try { if (id) datos = await A.cargarEscenario(id); } catch (e) { console.error(e); }
+  if (!datos) { try { const l = await A.listar(); if (l[0]) datos = await A.cargarEscenario(l[0].id); } catch (e) { /* nada */ } }
+  if (datos) mostrar(E.deserializar(datos).escenario);
+  else { mostrar(E.crear({ plantilla: 'rally', semilla: 4242, nombre: 'Circuito de ejemplo' })); aviso('No hay escenarios guardados: se muestra uno de ejemplo'); }
+})();
